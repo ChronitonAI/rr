@@ -1835,6 +1835,8 @@ set(TESTS_WITH_PROGRAM
   seek_event
   seekticks_threads
   segfault
+  segv_in_syscallbuf
+  segv_in_syscallbuf_race
   setuid
   shared_map
   shared_persistent_file
