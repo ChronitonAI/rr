@@ -1640,6 +1640,7 @@ set(BASIC_TESTS
   x86/x87_save_segment
   x86/x87env
   wait
+  wait_options_emulated_stop
   wait_sigstop
   waitid_pgid_zero
   waitid_rusage
