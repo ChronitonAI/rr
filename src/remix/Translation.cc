@@ -435,6 +435,46 @@ static void remove_all_write_protection_via_trie(PageTrieNode* node, int level,
   }
 }
 
+static void find_write_protected_via_trie(PageTrieNode* node, int level,
+                                          uintptr_t node_page,
+                                          uintptr_t start_page,
+                                          uintptr_t end_page,
+                                          Vector<RemixMemoryRange>* ranges) {
+  if (level == 0) {
+    // All "pages" in the last level node belong to the same hardware page so
+    // must have the same protection.
+    if (node->prot[0] & PROT_WRITE_PROTECTED) {
+      uint64_t start = uint64_t(node_page) << page_bits;
+      if (ranges->size() && ranges->last().end == start) {
+        ranges->last().end = start + PAGE_SIZE;
+      } else {
+        ranges->push_back(RemixMemoryRange{ start, start + PAGE_SIZE });
+      }
+    }
+    return;
+  }
+  uintptr_t level_bits = level * page_trie_fanout_bits;
+  for (int i = 0; i < page_trie_fanout; ++i) {
+    PageTrieNode* n = node->children[i];
+    uintptr_t entry_start = node_page + (uintptr_t(i) << level_bits);
+    uintptr_t entry_end = entry_start + (uintptr_t(1) << level_bits);
+    // Pages we write-protected have last-level entries in the trie.
+    if (n && max(entry_start, start_page) < min(entry_end, end_page)) {
+      find_write_protected_via_trie(n, level - 1, entry_start, start_page,
+                                    end_page, ranges);
+    }
+  }
+}
+
+void Translation::find_write_protected(app_pc start, app_pc end,
+                                       Vector<RemixMemoryRange>* ranges) {
+  find_write_protected_via_trie(
+      &page_map, page_trie_levels - 1, 0, uintptr_t(start) >> page_bits,
+      min(uintptr_t(1) << trie_address_space_bits, uintptr_t(end)) >>
+          page_bits,
+      ranges);
+}
+
 void Translation::dump_translation_chain_lengths() {
   if (!(remix_log_modules & REMIX_LOG)) {
     return;

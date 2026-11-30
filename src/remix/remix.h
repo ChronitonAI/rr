@@ -162,6 +162,27 @@ intptr_t remix_init(RemixAddressSpaceUid* uid, void* free_start, void* free_end,
  */
 void remix_will_unload();
 
+struct RemixMemoryRange {
+  uint64_t start;
+  uint64_t end;
+};
+
+/**
+ * Called when rr checks its record of the tracee's memory mappings, which is
+ * the application's view of them, against the kernel's. Finds the pages in the
+ * |num_ranges| sorted, page-aligned |ranges| that the module has made
+ * read-only although the application has them mapped writable (see
+ * "Self-modifying Code" in README.md), stores them as sorted ranges in
+ * |remix_write_protected_ranges| and returns the number of ranges.
+ */
+int remix_find_write_protected_ranges(const RemixMemoryRange* ranges,
+                                      int num_ranges);
+/**
+ * The results of the last remix_find_write_protected_ranges call. Valid until
+ * the next call.
+ */
+extern RemixMemoryRange* remix_write_protected_ranges;
+
 /**
  * Called in a child after it has forked from the parent.
  */

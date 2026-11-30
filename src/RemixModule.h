@@ -230,6 +230,16 @@ public:
 
   void notify_remix_apply_quirk(ReplayTask* t, RemixQuirk quirk, uintptr_t arg2 = 0, uintptr_t arg3 = 0, uintptr_t arg4 = 0, uintptr_t arg5 = 0);
 
+  /**
+   * Returns the parts of |ranges| (sorted and page-aligned) whose pages the
+   * module has made read-only although the application has them mapped
+   * writable, to detect writes to code it has translated (see
+   * "Self-modifying Code" in remix/README.md). For these pages the kernel's
+   * protection differs from the application's.
+   */
+  std::vector<MemoryRange> find_write_protected_ranges(
+      ReplayTask* t, const std::vector<MemoryRange>& ranges) const;
+
   StopReason last_remix_execute_stop_reason() const { return last_stop_reason; }
 
   void set_log_modules(ReplayTask* t, uint32_t modules);

@@ -1860,6 +1860,63 @@ KernelMapping AddressSpace::vdso() const {
 }
 
 /**
+ * When remix translates code in memory that the application has mapped
+ * writable and executable, it makes that memory read-only, and writable again
+ * when the application writes to it (see "Self-modifying Code" in
+ * remix/README.md). Our cached mappings are the application's view, so give
+ * PROT_WRITE back to the pages of the kernel's mappings |kernel_maps| (sorted)
+ * that the remix module has write-protected, splitting mappings as needed.
+ * Only pages that are writable in our cached mappings |mem| but not in the
+ * kernel's can be such pages, so the module is asked only about those, and not
+ * at all if there are none.
+ */
+static void add_remix_write_protected_pages(
+    ReplayTask* t, const AddressSpace::MemoryMap& mem, const RemixModule& remix,
+    vector<KernelMapping>* kernel_maps) {
+  vector<MemoryRange> candidates;
+  for (const KernelMapping& km : *kernel_maps) {
+    if (km.prot() & PROT_WRITE) {
+      continue;
+    }
+    for (auto it = mem.lower_bound(km);
+         it != mem.end() && it->first.start() < km.end(); ++it) {
+      if (it->second.map.prot() & PROT_WRITE) {
+        candidates.push_back(it->first.intersect(km));
+      }
+    }
+  }
+  if (candidates.empty()) {
+    return;
+  }
+  vector<MemoryRange> wp = remix.find_write_protected_ranges(t, candidates);
+  if (wp.empty()) {
+    return;
+  }
+
+  vector<KernelMapping> result;
+  size_t i = 0;
+  for (const KernelMapping& km : *kernel_maps) {
+    while (i < wp.size() && wp[i].end() <= km.start()) {
+      ++i;
+    }
+    remote_ptr<void> start = km.start();
+    for (size_t j = i; j < wp.size() && wp[j].start() < km.end(); ++j) {
+      MemoryRange r = wp[j].intersect(km);
+      if (start < r.start()) {
+        result.push_back(km.subrange(start, r.start()));
+      }
+      result.push_back(
+          km.subrange(r.start(), r.end()).set_prot(km.prot() | PROT_WRITE));
+      start = r.end();
+    }
+    if (start < km.end()) {
+      result.push_back(km.subrange(start, km.end()));
+    }
+  }
+  *kernel_maps = move(result);
+}
+
+/**
  * Iterate over /proc/maps segments for a task and verify that the
  * task's cached mapping matches the kernel's (given a lenient fuzz
  * factor).
@@ -1893,22 +1950,32 @@ void AddressSpace::verify(Task* t) const {
     LOG(debug) << "Task " << t->tid << " exited unexpectedly, ignoring";
     return;
   }
+  vector<KernelMapping> kernel_maps;
+  for (; !kernel_it.at_end(); ++kernel_it) {
+    const KernelMapping& km = kernel_it.current();
+    if (!remix_range.contains(km)) {
+      kernel_maps.push_back(km);
+    }
+  }
+  if (remix_module_) {
+    add_remix_write_protected_pages(static_cast<ReplayTask*>(t), mem,
+                                    *remix_module_, &kernel_maps);
+  }
+
   // Each of these sets |*m| to the next mapping outside the remix module's
   // memory, merged with all the adjacent mappings it can be merged with, and
   // returns false if there is none.
+  auto km_it = kernel_maps.begin();
   auto next_kernel_mapping = [&](KernelMapping* m) -> bool {
-    while (!kernel_it.at_end()) {
-      *m = kernel_it.current();
-      ++kernel_it;
-      while (!kernel_it.at_end() &&
-             try_merge_adjacent(m, kernel_it.current())) {
-        ++kernel_it;
-      }
-      if (!remix_range.contains(*m)) {
-        return true;
-      }
+    if (km_it == kernel_maps.end()) {
+      return false;
     }
-    return false;
+    *m = *km_it;
+    ++km_it;
+    while (km_it != kernel_maps.end() && try_merge_adjacent(m, *km_it)) {
+      ++km_it;
+    }
+    return true;
   };
   auto next_cached_mapping = [&](KernelMapping* m) -> bool {
     while (mem_it != mem.end()) {

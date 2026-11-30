@@ -94,6 +94,8 @@ This requires each fragment to have enough space for a jump to a stub, i.e. the 
 
 We use a W^X model. We monitor `mprotect`, `mmap` and `mremap` calls; when pages are mapped, unmapped or made writeable, invalidate all translations overlapping those pages. This is enough to handle code that really is W^X. For pages that are WX, we make them W^X internally. When executing code in a WX page, we use `mprotect` to make it read-only. Writes to the page will trigger SIGSEGV, and our handle will flip to the page to writable, invalidate its translations, and resume execution. When asked to create a translation for code in a writeable page, we reset the page to read-only. All fragments overlapping a WX page are restricted so that an instruction with a write operand must be the last instruction in a fragment, so if that instruction modifies the following instruction we still execute correctly --- invalidating the translation of the fragment for the following instruction. (We can only invalidate at the start of a fragment.)
 
+Pages we have made read-only this way are still writable from the application's (and rr's) point of view, but not in the kernel's memory map. When rr checks its memory map against the kernel's (`--check-cached-mmaps`), it asks the module for these pages with `remix_find_write_protected_ranges`.
+
 # Hints for writing tools
 
 Because rr is single-core only, only one thread in the replay can be running at a time so data races aren't a problem.

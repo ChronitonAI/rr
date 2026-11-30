@@ -1495,6 +1495,7 @@ set(BASIC_TESTS
   seccomp_veto_exec
   self_modifying_code
   self_modifying_code_mmap
+  x86/self_modifying_code_rwx
   self_modifying_code_wx
   self_shebang
   self_sigint
