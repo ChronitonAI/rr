@@ -1160,6 +1160,7 @@ set(BASIC_TESTS
   dlchecksum
   dup
   doublesegv
+  x86/dual_mapped_jit
   epoll_create
   epoll_create1
   epoll_edge
@@ -1507,7 +1508,9 @@ set(BASIC_TESTS
   setgroups
   setsid
   shared_exec
+  x86/shared_jit_other_process
   x86/shared_jit_syscall_writes
+  x86/shared_jit_transient_alias
   shared_monitor
   shared_offset
   shared_write
@@ -1731,6 +1734,7 @@ set(TESTS_WITH_PROGRAM
   diversion_sigtrap
   diversion_syscall
   dlopen
+  x86/dual_mapped_jit_race
   early_error
   elapsed_time
   exclusion_region

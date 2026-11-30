@@ -3616,7 +3616,7 @@ ssize_t Task::write_bytes_helper_no_notifications(remote_ptr<void> addr, ssize_t
     // can be stricter than ours: a remix module makes the writable pages it
     // runs code from read-only to notice writes to the code (see
     // "Self-modifying Code" in remix/README.md), and a fork child inherits
-    // that protection. The module's notification of our write drops the
+    // that protection. The modules' notifications of our write drop the
     // translations of the code, so write the shared memory that the kernel
     // refuses through the emulated file backing it, and what follows it (e.g.
     // a private mapping) through /proc/<pid>/mem, until the write is done or

@@ -97,6 +97,7 @@ extern "C" AsmStub unconditional_stop_stub;
 extern "C" AsmStub conditional_stop_stub;
 extern "C" AsmStub conditional_breakpoint_fault_stop_stub;
 extern "C" AsmStub conditional_syscall_stop_stub;
+extern "C" AsmStub source_check_mismatch_stub;
 extern "C" AsmStub monitor_syscall_before_stub;
 extern "C" AsmStub monitor_syscall_stub;
 
@@ -259,6 +260,46 @@ void Generator::emit_conditional_syscall_stop() {
   emit_.lea(label, R8());
   emit_.jmp_long(conditional_syscall_stop_stub);
   emit_.label(label);
+}
+
+void Generator::emit_source_check(app_pc end_pc) {
+  // Compare whole 8-byte words, at least one. Reading past the code is fine
+  // as long as we stay in the pages it occupies: when the words would extend
+  // past the last page of the code, end them at the end of the code instead,
+  // which keeps them in its first page.
+  size_t pc_len = end_pc - start_pc;
+  size_t count = (max<size_t>(pc_len, 8) + 7) / 8;
+  app_pc check_start = start_pc;
+  if (floor_page_size(check_start + count * 8 - 1) !=
+      floor_page_size(end_pc - 1)) {
+    check_start = end_pc - count * 8;
+  }
+
+  data_buffer.allocate((-uintptr_t(data_buffer.next())) & 7);
+  uint8_t* copy = static_cast<uint8_t*>(data_buffer.allocate(count * 8));
+  memcpy(copy, check_start, count * 8);
+  SourceCheck* check =
+      static_cast<SourceCheck*>(data_buffer.allocate(sizeof(SourceCheck)));
+  check->translation = code_buffer.next();
+  check->pc = start_pc;
+  check->pc_len = pc_len;
+
+  GeneratedCode* mismatch = stub_buffer.next();
+  Assembler stub_emit(mismatch);
+  stub_emit.lea(Assembler::IPRelConst(check), R8());
+  stub_emit.jmp_long(source_check_mismatch_stub);
+  stub_buffer.mark_allocated(stub_emit.next());
+
+  // The flags are application state even where the fragment doesn't read
+  // them: if the code has changed, the new code may.
+  emit_save_flags(DR_REG_R10);
+  emit_.mov(check_start, R9());
+  for (size_t i = 0; i < count; ++i) {
+    emit_.mov(RegMem64(R9()), int32_t(i * 8), R11());
+    emit_.cmp(IPRel64(copy + i * 8), R11());
+    emit_.jcc_long(DR_PRED_NZ, mismatch);
+  }
+  emit_restore_flags(DR_REG_R10);
 }
 
 void Generator::emit_monitor_before_syscall(uint8_t is_32bit) {
@@ -1215,6 +1256,12 @@ void Generator::complete_fragment(GeneratedFragment* generated) {
 
   BranchInfo branches[] = { lookup_branch(taken_pc),
                             lookup_branch(not_taken_pc) };
+  for (auto& branch : branches) {
+    if (branch.state == BRANCH_JUMP && branch.addr == code_buffer.next() &&
+        self_loop_entry) {
+      branch.addr = self_loop_entry;
+    }
+  }
   BranchType follow =
       conditional_branch_taken ? BRANCH_TAKEN : BRANCH_NOT_TAKEN;
 

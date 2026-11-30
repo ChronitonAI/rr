@@ -124,6 +124,7 @@ public:
         instruction_count(0),
         instruction_index(0),
         conditional_branch_start(nullptr),
+        self_loop_entry(nullptr),
         need_to_update_rcb(false),
         conditional_branch_len(0),
         regs_match_application(0xF0FF),
@@ -218,6 +219,12 @@ public:
   void emit_conditional_stop();
   void emit_conditional_breakpoint_fault_stop();
   void emit_conditional_syscall_stop();
+  /**
+   * Emit a check that the application code in [start_pc, end_pc) is still
+   * what we're translating, for code that can be changed through another
+   * mapping of its memory.
+   */
+  void emit_source_check(app_pc end_pc);
   void emit_monitor_before_syscall(uint8_t is_32bit);
   void emit_monitor_after_syscall(uint8_t is_32bit);
   void emit_syscall();
@@ -398,6 +405,10 @@ protected:
 
   // Conditional-branch state
   GeneratedCode* conditional_branch_start;
+  // If set, where a branch from this fragment to its own start can go
+  // instead: past the check of aliased code, which can't change while the
+  // fragment loops.
+  GeneratedCode* self_loop_entry;
   // Set during first pass
   bool need_to_update_rcb;
   uint8_t conditional_branch_len;
@@ -644,6 +655,10 @@ public:
     } else {
       next_page_prot = page_prot;
     }
+    // Code that can be changed through another mapping of its memory, by
+    // any write instruction.
+    bool aliased =
+        is_aliased_code(start_pc, start_pc + MAX_BYTES_PER_FRAGMENT);
 
     // FIRST PASS:
     flow_analysis.begin_forward_analysis_pass();
@@ -685,15 +700,17 @@ public:
       // * We started in a PROT_WRITE page and we have seen a write instruction
       // * The instruction extends into the next page and that page is PROT_WRITE and
       // we have seen a write instruction.
+      // * The code is aliased and we have seen a write instruction.
       // In PROT_WRITE pages fragments can't have any instructions following a write
       // instruction since that write might invalidate following instructions in the
-      // fragment.
+      // fragment. The same goes for aliased code, which any write might change
+      // through another mapping.
       // XXX a "rep stos/movs" might overwrite itself; we don't handle that properly
       // because all iterations are folded into a single fragment.
       if (pc > start_pc &&
           ((opflags & TERMINATE_BEFORE) || is_visited_pc(pc) ||
            (seen_write_instruction &&
-            ((page_prot & PROT_WRITE) ||
+            (aliased || (page_prot & PROT_WRITE) ||
              (floor_page_size(next_pc - 1) != start_pc_page &&
               (next_page_prot & PROT_WRITE)))))) {
         result.set_next_pc(pc);
@@ -776,21 +793,33 @@ public:
     remix_assert(emit_.next() == code_buffer.next());
 
     // Emit stops that happen before the instruction executes
-    if (!Translation::translation_mode()) {
-      if (start_pc == stop_pc) {
-        if (stop_mode == STOP_AT_IP) {
-          emit_unconditional_stop();
-        } else if (stop_mode == STOP_AT_TARGET) {
-          emit_conditional_stop();
-        } else if (stop_mode == STOP_AT_BREAKPOINT_FAULT) {
-          emit_conditional_breakpoint_fault_stop();
-        } else if (stop_mode == STOP_AT_IP_EMULATE) {
-          // We should have forced this fragment to have a single
-          // instruction.
-          remix_assert(instruction_count == 1);
-        }
+    if (!Translation::translation_mode() && start_pc == stop_pc) {
+      if (stop_mode == STOP_AT_IP) {
+        emit_unconditional_stop();
+      } else if (stop_mode == STOP_AT_TARGET) {
+        emit_conditional_stop();
+      } else if (stop_mode == STOP_AT_BREAKPOINT_FAULT) {
+        emit_conditional_breakpoint_fault_stop();
+      } else if (stop_mode == STOP_AT_IP_EMULATE) {
+        // We should have forced this fragment to have a single
+        // instruction.
+        remix_assert(instruction_count == 1);
       }
+    }
 
+    // Before anything that depends on the code itself.
+    if (aliased && is_aliased_code(start_pc, pc)) {
+      emit_source_check(pc);
+      // Without a write instruction, nothing can change the code between
+      // the fragment's iterations: nothing else runs in between. Loop back
+      // past the check, unless something before it has to run every time.
+      if (!seen_write_instruction && !is_visited_pc(start_pc) &&
+          (start_pc != stop_pc || Translation::translation_mode())) {
+        self_loop_entry = emit_.next();
+      }
+    }
+
+    if (!Translation::translation_mode()) {
       switch (instr_get_opcode(&instruction_buf[0])) {
         case OP_syscall:
           emit_conditional_syscall_stop();
@@ -899,6 +928,9 @@ public:
       if (b) {
         // Already translated so just jump to the translation ... which could be
         // this fragment itself.
+        if (b == code_buffer.next() && self_loop_entry) {
+          b = self_loop_entry;
+        }
         emit_.jmp(b);
         result.have_next_pc = false;
       }

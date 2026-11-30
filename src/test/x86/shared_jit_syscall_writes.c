@@ -138,7 +138,8 @@ static void run_tests(uint8_t* mem, int memfd) {
     }
   }
 
-  /* A fork child changes it and runs the new code. */
+  /* A fork child changes it. The child runs the new code, except in the
+     second round, and then the parent does. */
   for (i = 1; i <= 3; ++i) {
     for (kind = 0; kind < NUM_KINDS; ++kind) {
       uint32_t value = 10000 + 1000 * kind + i;
@@ -147,11 +148,14 @@ static void run_tests(uint8_t* mem, int memfd) {
       test_assert(child >= 0);
       if (!child) {
         change(mem, memfd, kind, value);
-        test_assert(call(mem, kind) == (int)value);
+        if (i != 2) {
+          test_assert(call(mem, kind) == (int)value);
+        }
         exit(0);
       }
       test_assert(child == waitpid(child, &status, 0));
       test_assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+      test_assert(call(mem, kind) == (int)value);
     }
   }
 }

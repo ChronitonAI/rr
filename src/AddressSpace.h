@@ -583,6 +583,16 @@ public:
   }
 
   /**
+   * Return the parts of this address space's MAP_SHARED file mappings whose
+   * memory is also mapped MAP_SHARED at another address, in this or another
+   * address space of the session: memory that can change without any write
+   * to its addresses here. Any such mapping counts, whatever its protection,
+   * since a buffered mprotect can make it writable before we know. Sorted,
+   * with overlapping and adjacent ranges merged.
+   */
+  std::vector<MemoryRange> aliased_shared_ranges() const;
+
+  /**
    * Recording only. The value of the tracee's
    * preload_globals.writable_fd_generation when we last validated the fd
    * tables of this address space.
@@ -1121,10 +1131,12 @@ private:
     if (is_indexed_mapping(m)) {
       shared_file_mappings[std::make_pair(m.map.device(), m.map.inode())]
           .insert(m.map.start());
+      shared_mappings_changed();
     }
   }
   void unindex_mapping(const Mapping& m) {
     if (is_indexed_mapping(m)) {
+      shared_mappings_changed();
       auto it = shared_file_mappings.find(
           std::make_pair(m.map.device(), m.map.inode()));
       if (it != shared_file_mappings.end()) {
@@ -1135,6 +1147,13 @@ private:
       }
     }
   }
+
+  void shared_mappings_changed();
+  /**
+   * Notify the remix modules of the other MAP_SHARED mappings of the memory
+   * rr wrote at [addr, addr + num_bytes), in any address space.
+   */
+  void notify_aliases_written(remote_ptr<void> addr, size_t num_bytes);
 
   /**
    * Call this only during recording.

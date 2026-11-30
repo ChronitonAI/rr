@@ -71,6 +71,21 @@ extern PatchCallback patch_callback;
  */
 typedef uint8_t AsmStub[1];
 
+/**
+ * A fragment translated from code that can be changed through another
+ * mapping of its memory (see "Aliased Code" in the design doc) starts by
+ * checking that the code is unchanged, against a copy taken when it was
+ * translated. This describes the fragment for when the check fails.
+ * Keep in sync with source_check_mismatch_stub!
+ */
+struct SourceCheck {
+  // The start of the fragment
+  GeneratedCode* translation;
+  // The application code the fragment translates
+  app_pc pc;
+  uint64_t pc_len;
+};
+
 // Functions defined in assembly code.
 void run_fragment(Fragment fragment);
 void save_xmm_state();
@@ -87,6 +102,7 @@ void wx_sighandler_internal(void);
 // If pending_fip is non-null, copy it back to our CPU's FIP.
 void flush_pending_fip(void);
 void handle_xsave(int opcode, void* tracee_xsave_region);
+void source_check_failed(SourceCheck* check);
 }
 
 const uint64_t RFLAG_TF = 0x100;
@@ -178,5 +194,8 @@ extern LinearAllocator<uint8_t> data_buffer;
 
 // Called by Generator during codegen.
 bool is_visited_pc(app_pc pc);
+// True if code in [start, end) might be changed through another mapping of
+// its memory.
+bool is_aliased_code(app_pc start, app_pc end);
 
 #endif /* RR_ENGINE_H_ */

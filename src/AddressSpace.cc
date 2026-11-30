@@ -1402,6 +1402,150 @@ void AddressSpace::notify_written(Task* t, remote_ptr<void> addr,
                                     MemoryRange(addr, num_bytes));
     }
   }
+  // The other mappings of the same memory see the write too. That includes
+  // writes of a new mapping's initial data, which the mapping's own remix
+  // module ignores.
+  if (!(flags & (Task::IS_AUTO_REMOTE_MEMORY | Task::IS_BREAKPOINT_RELATED))) {
+    notify_aliases_written(addr, num_bytes);
+  }
+}
+
+void AddressSpace::notify_aliases_written(remote_ptr<void> addr,
+                                          size_t num_bytes) {
+  if (shared_file_mappings.empty() || !session_->is_replaying()) {
+    return;
+  }
+  MemoryRange written(addr, num_bytes);
+  vector<AddressSpace*> vms;
+  for (const auto& m : maps_containing_or_after(addr)) {
+    if (m.map.start() >= written.end()) {
+      break;
+    }
+    // Leave out rr's own mappings.
+    if (!is_indexed_mapping(m) || m.flags) {
+      continue;
+    }
+    MemoryRange r = m.map.intersect(written);
+    uint64_t offset = m.map.file_offset_bytes() + (r.start() - m.map.start());
+    uint64_t end_offset = offset + r.size();
+    auto key = make_pair(m.map.device(), m.map.inode());
+    if (vms.empty()) {
+      vms = session_->vms();
+    }
+    for (AddressSpace* vm : vms) {
+      if (!vm->remix_module_) {
+        continue;
+      }
+      auto it = vm->shared_file_mappings.find(key);
+      if (it == vm->shared_file_mappings.end()) {
+        continue;
+      }
+      for (auto start : it->second) {
+        if (vm == this && start == m.map.start()) {
+          continue;
+        }
+        const Mapping& alias = vm->mapping_of(start);
+        if (alias.flags) {
+          continue;
+        }
+        uint64_t alias_offset = alias.map.file_offset_bytes();
+        uint64_t lo = max(offset, alias_offset);
+        uint64_t hi = min(end_offset, alias_offset + alias.map.size());
+        if (lo < hi) {
+          vm->remix_module_->notify_written_through_alias(
+              MemoryRange(alias.map.start() + (lo - alias_offset), hi - lo));
+        }
+      }
+    }
+  }
+}
+
+void AddressSpace::shared_mappings_changed() {
+  session_->shared_mappings_changed();
+}
+
+vector<MemoryRange> AddressSpace::aliased_shared_ranges() const {
+  vector<MemoryRange> ranges;
+  if (shared_file_mappings.empty()) {
+    return ranges;
+  }
+  vector<AddressSpace*> vms;
+  for (const auto& entry : shared_file_mappings) {
+    // Leave out rr's own mappings.
+    bool have_mapping = false;
+    for (auto start : entry.second) {
+      if (!mapping_of(start).flags) {
+        have_mapping = true;
+        break;
+      }
+    }
+    if (!have_mapping) {
+      continue;
+    }
+    if (vms.empty()) {
+      vms = session_->vms();
+    }
+    // Find the offsets of the file that are mapped more than once in the
+    // session.
+    vector<pair<uint64_t, int>> edges;
+    for (AddressSpace* vm : vms) {
+      auto it = vm->shared_file_mappings.find(entry.first);
+      if (it == vm->shared_file_mappings.end()) {
+        continue;
+      }
+      for (auto start : it->second) {
+        const Mapping& m = vm->mapping_of(start);
+        if (m.flags) {
+          continue;
+        }
+        edges.push_back(make_pair(m.map.file_offset_bytes(), 1));
+        edges.push_back(
+            make_pair(m.map.file_offset_bytes() + m.map.size(), -1));
+      }
+    }
+    // A mapping's end sorts before another's start at the same offset, so
+    // adjacent mappings don't overlap.
+    sort(edges.begin(), edges.end());
+    vector<pair<uint64_t, uint64_t>> multiply_mapped;
+    int count = 0;
+    uint64_t multiply_mapped_start = 0;
+    for (const auto& e : edges) {
+      if (count == 1 && e.second > 0) {
+        multiply_mapped_start = e.first;
+      } else if (count == 2 && e.second < 0 &&
+                 e.first > multiply_mapped_start) {
+        multiply_mapped.push_back(make_pair(multiply_mapped_start, e.first));
+      }
+      count += e.second;
+    }
+    for (auto start : entry.second) {
+      const Mapping& m = mapping_of(start);
+      if (m.flags) {
+        continue;
+      }
+      uint64_t offset = m.map.file_offset_bytes();
+      uint64_t end_offset = offset + m.map.size();
+      for (const auto& r : multiply_mapped) {
+        uint64_t lo = max(offset, r.first);
+        uint64_t hi = min(end_offset, r.second);
+        if (lo < hi) {
+          ranges.push_back(MemoryRange(m.map.start() + (lo - offset), hi - lo));
+        }
+      }
+    }
+  }
+  sort(ranges.begin(), ranges.end());
+  vector<MemoryRange> result;
+  for (const auto& r : ranges) {
+    if (!result.empty() && r.start() <= result.back().end()) {
+      if (r.end() > result.back().end()) {
+        result.back() = MemoryRange(result.back().start(), r.end());
+      }
+    } else {
+      result.push_back(r);
+    }
+  }
+  return result;
 }
 
 void AddressSpace::remove_all_watchpoints() {

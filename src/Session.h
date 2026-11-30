@@ -284,6 +284,15 @@ public:
    */
   std::vector<AddressSpace*> vms() const;
 
+  /**
+   * Changes whenever an address space is created or destroyed or the
+   * MAP_SHARED file mappings of an address space change.
+   */
+  uint64_t shared_mappings_generation() const {
+    return shared_mappings_generation_;
+  }
+  void shared_mappings_changed() { ++shared_mappings_generation_; }
+
   virtual RecordSession* as_record() { return nullptr; }
   virtual ReplaySession* as_replay() { return nullptr; }
   virtual DiversionSession* as_diversion() { return nullptr; }
@@ -455,6 +464,7 @@ protected:
   void assert_fully_initialized() const;
 
   AddressSpaceMap vm_map;
+  uint64_t shared_mappings_generation_;
   TaskMap task_map;
   ThreadGroupMap thread_group_map_;
 

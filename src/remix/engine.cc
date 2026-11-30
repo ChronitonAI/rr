@@ -103,6 +103,10 @@ struct SavedInvalidFragment {
 
 static Hashtable<app_pc>* visit_pc_hash;
 static Vector<SavedInvalidFragment>* saved_invalid_fragments;
+// See remix_set_aliased_ranges. Sorted and disjoint.
+static Vector<RemixAliasedRange>* aliased_ranges;
+// The ranges before the current remix_set_aliased_ranges sequence
+static Vector<RemixAliasedRange>* previous_aliased_ranges;
 
 void engine_init(void* nz_start, size_t nz_size, uint32_t flags,
                  uint64_t tracee_xcr0) {
@@ -159,6 +163,8 @@ void engine_init(void* nz_start, size_t nz_size, uint32_t flags,
   ::tracee_xcr0 = tracee_xcr0;
   Translation::init();
   saved_invalid_fragments = new Vector<SavedInvalidFragment>();
+  aliased_ranges = new Vector<RemixAliasedRange>();
+  previous_aliased_ranges = new Vector<RemixAliasedRange>();
 }
 
 void add_visit_pc(app_pc pc) {
@@ -180,6 +186,38 @@ void remove_visit_pc(app_pc pc) {
 
 bool is_visited_pc(app_pc pc) {
   return visit_pc_hash && visit_pc_hash->lookup(pc);
+}
+
+// Returns the index of the first range in |ranges| that ends after |pc|,
+// or ranges->size() if there is none.
+static size_t first_range_ending_after(Vector<RemixAliasedRange>* ranges,
+                                       app_pc pc) {
+  size_t low = 0;
+  size_t high = ranges->size();
+  while (low < high) {
+    size_t mid = (low + high) / 2;
+    if ((app_pc)(*ranges)[mid].end <= pc) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  return low;
+}
+
+bool is_aliased_code(app_pc start, app_pc end) {
+  if (!aliased_ranges->size()) {
+    return false;
+  }
+  size_t i = first_range_ending_after(aliased_ranges, start);
+  return i < aliased_ranges->size() && (app_pc)(*aliased_ranges)[i].start < end;
+}
+
+static bool is_covered_by(Vector<RemixAliasedRange>* ranges, app_pc start,
+                          app_pc end) {
+  size_t i = first_range_ending_after(ranges, start);
+  return i < ranges->size() && (app_pc)(*ranges)[i].start <= start &&
+         end <= (app_pc)(*ranges)[i].end;
 }
 
 static bool is_visited_or_stop_pc(app_pc pc) {
@@ -665,7 +703,8 @@ static void notify_modified_ranges_for_event(ModifiedRangeAndProt* ranges,
               start, end, prot, (int)change_type);
 
     if (change_type == MEM_MAP || change_type == MEM_UNMAP ||
-        change_type == MEM_WRITE_BREAKPOINT) {
+        change_type == MEM_WRITE_BREAKPOINT ||
+        change_type == MEM_WRITE_THROUGH_ALIAS) {
       invalidate_code(start, end);
     }
     if (prot >= 0) {
@@ -970,6 +1009,34 @@ void remix_notify_modified_ranges(ModifiedRangeAndProt* ranges,
                                   int num_ranges) {
   AutoSaveRestoreState save_state;
   notify_modified_ranges(ranges, num_ranges);
+}
+
+void remix_set_aliased_ranges(RemixAliasedRange* ranges, int num_ranges,
+                              uint32_t flags) {
+  AutoSaveRestoreState save_state;
+  if (!(flags & REMIX_ALIASED_RANGES_APPEND)) {
+    swap(aliased_ranges, previous_aliased_ranges);
+    aliased_ranges->clear();
+  }
+  for (int i = 0; i < num_ranges; ++i) {
+    app_pc start = (app_pc)ranges[i].start;
+    app_pc end = (app_pc)ranges[i].end;
+    remix_assert(start < end);
+    remix_assert(!aliased_ranges->size() ||
+                 (app_pc)aliased_ranges->last().end < start);
+    remix_log(REMIX_LOG_EXEC, "aliased range %p-%p", start, end);
+    if (!is_covered_by(previous_aliased_ranges, start, end)) {
+      // Existing translations of code here don't check it.
+      invalidate_code(start, end);
+    }
+    aliased_ranges->push_back(ranges[i]);
+  }
+}
+
+void source_check_failed(SourceCheck* check) {
+  remix_log(REMIX_LOG_EXEC, "Code at pc=%p changed since translation at %p",
+            check->pc, check->translation);
+  invalidate_code(check->pc, check->pc + check->pc_len);
 }
 
 StopReason remix_execute(uint32_t flags, ModifiedRangeAndProt* ranges,

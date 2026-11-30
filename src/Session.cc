@@ -56,7 +56,8 @@ struct Session::CloneCompletion {
 };
 
 Session::Session()
-    : tracee_socket(make_shared<ScopedFd>()),
+    : shared_mappings_generation_(1),
+      tracee_socket(make_shared<ScopedFd>()),
       tracee_socket_receiver(make_shared<ScopedFd>()),
       tracee_socket_fd_number(0),
       next_task_serial_(1),
@@ -82,7 +83,8 @@ Session::~Session() {
 }
 
 Session::Session(const Session& other)
-    : statistics_(other.statistics_),
+    : shared_mappings_generation_(1),
+      statistics_(other.statistics_),
       tracee_socket(other.tracee_socket),
       tracee_socket_receiver(other.tracee_socket_receiver),
       tracee_socket_fd_number(other.tracee_socket_fd_number),
@@ -124,6 +126,7 @@ AddressSpace::shr_ptr Session::create_vm(Task* t, const std::string& exe,
   AddressSpace::shr_ptr as(new AddressSpace(t, exe, exec_count));
   as->insert_task(t);
   vm_map[as->uid()] = as.get();
+  shared_mappings_changed();
   return as;
 }
 
@@ -141,6 +144,7 @@ AddressSpace::shr_ptr Session::clone(Task* t, AddressSpace::shr_ptr vm) {
                                                 vm->uid().exec_count()));
   }
   vm_map[as->uid()] = as.get();
+  shared_mappings_changed();
   return as;
 }
 
@@ -260,6 +264,7 @@ void Session::on_destroy(AddressSpace* vm) {
   DEBUG_ASSERT(vm->task_set().size() == 0);
   DEBUG_ASSERT(vm_map.count(vm->uid()) == 1);
   vm_map.erase(vm->uid());
+  shared_mappings_changed();
 }
 
 void Session::on_destroy(Task* t) {
