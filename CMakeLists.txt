@@ -1812,6 +1812,7 @@ set(TESTS_WITH_PROGRAM
   x86/rdtsc_loop2
   x86/rdtsc_interfering
   read_big_struct
+  x86/remix_divergence_checks
   remove_latest_trace
   restart_abnormal_exit
   reverse_continue_breakpoint

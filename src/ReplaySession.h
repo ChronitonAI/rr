@@ -466,6 +466,7 @@ private:
                                   Ticks ticks,
                                   remote_code_ptr in_syscallbuf_syscall_hook);
   void prepare_syscallbuf_records(ReplayTask* t, Ticks ticks);
+  void check_syscallbuf_records(ReplayTask* t);
   Completion flush_syscallbuf(ReplayTask* t,
                               const StepConstraints& constraints);
   Completion patch_next_syscall(ReplayTask* t,
@@ -487,6 +488,9 @@ private:
   TraceReader trace_in;
   TraceFrame trace_frame;
   ReplayTraceStep current_step;
+  // The records of the syscall buffer flush being replayed, as recorded,
+  // when remix executes the task (see check_syscallbuf_records).
+  std::vector<uint8_t> recorded_syscallbuf_records;
   Ticks ticks_at_start_of_event;
   CPUIDBugDetector cpuid_bug_detector;
   siginfo_t last_siginfo_;

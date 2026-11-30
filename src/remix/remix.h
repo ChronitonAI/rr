@@ -47,6 +47,16 @@ extern struct user_regs_struct remix_target_registers;
  */
 extern uint64_t remix_target_rcb;
 
+/**
+ * Set to nonzero by remix_execute with STOP_AT_TARGET when execution reached
+ * remix_target_registers.rip with RCB remix_target_rcb, but with registers
+ * that didn't match remix_target_registers. The registers at the last such
+ * point are saved in remix_target_mismatch_registers. Cleared at the start of
+ * each remix_execute.
+ */
+extern uint8_t remix_target_mismatch;
+extern struct user_regs_struct remix_target_mismatch_registers;
+
 enum {
   REMIX_LOG_GEN = 0x1,
   REMIX_LOG_EXEC = 0x2,
@@ -302,10 +312,10 @@ enum StopReason {
    */
   STOPPED_SINGLESTEP = 3,
   /**
-   * We stopped due to executing an instruction that should trigger a
-   * synchronous signal under rr (e.g. RDTSC, INT). The instruction itself was
-   * treated as a nop except for advancing the program counter. If
-   * singlestepping was requested then we also completed the singlestep.
+   * We stopped at an instruction that should trigger a synchronous signal
+   * under rr (e.g. RDTSC, INT). The instruction itself was not executed and
+   * the program counter is left pointing at it. If singlestepping was
+   * requested then we also completed the singlestep.
    * For STOP_AT_TARGET/STOP_AT_IP/STOP_AT_BREAKPOINT_FAULT we may now be at
    * the target.
    */

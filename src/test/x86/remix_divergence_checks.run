@@ -1,0 +1,46 @@
+source `dirname $0`/util.sh
+# remix only replays 64-bit tracees.
+skip_if_test_32_bit
+
+# Make the remix replay diverge in one place and check that it fails there
+# instead of replaying to the end. (Not under test-monitor, which would
+# gather diagnostics when rr fails as expected.)
+function check_remix_divergence { option=$1; message=$2;
+  _RR_TRACE_DIR="$workdir" timeout $TIMEOUT \
+      rr $GLOBAL_OPTIONS remix --$option NullTool \
+      1> remix-$option.out 2> remix-$option.err
+  if [[ $? == 0 ]]; then
+    failed ": remix --$option didn't fail"
+  elif ! grep -q -- "$message" remix-$option.err; then
+    failed ": remix --$option didn't fail with '$message':"
+    echo "--------------------------------------------------"
+    cat remix-$option.err
+    echo "--------------------------------------------------"
+  fi
+}
+
+record $TESTNAME ud2
+remix
+check_remix EXIT-SUCCESS
+check_remix_divergence perturb-signal-registers \
+    "Mismatched registers at ip .*, replay vs rec: rsi .*remix ran into SIGILL"
+check_remix_divergence perturb-trap-registers \
+    "Mismatched registers at trapped [a-z]*, replay vs rec: rsi "
+if [[ "$LIB_ARG" != "-n" ]]; then
+  check_remix_divergence perturb-syscallbuf-record \
+      "Mismatched syscallbuf record 0 at offset 0: replay syscallno="
+fi
+
+# remix stops after the tracee's own int3, which raised the SIGTRAP.
+record $TESTNAME int3
+remix
+check_remix EXIT-SUCCESS
+check_remix_divergence perturb-signal-registers \
+    "Mismatched registers, replay vs rec: rsi "
+
+# remix stops at a hlt, which raises SIGSEGV under rr, without executing it.
+record $TESTNAME hlt
+remix
+check_remix EXIT-SUCCESS
+check_remix_divergence perturb-signal-registers \
+    "Mismatched registers at ip .*, replay vs rec: rsi .*remix stopped at"

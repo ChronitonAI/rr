@@ -8,6 +8,7 @@
 #include "RemixModule.h"
 #include "log.h"
 #include "rr/rr.h"
+#include "util.h"
 
 using namespace std;
 
@@ -158,6 +159,71 @@ void ReplayTask::validate_regs(uint32_t flags) {
   Registers::Comparison comparison = regs().compare_with(rec_regs);
   ASSERT(this, !comparison.mismatch_count) << "Mismatched registers, replay vs rec: "
       << comparison;
+}
+
+static const char* trapped_instruction_name(SpecialInstOpcode opcode) {
+  switch (opcode) {
+    case SpecialInstOpcode::X86_RDTSC:
+      return "rdtsc";
+    case SpecialInstOpcode::X86_RDTSCP:
+      return "rdtscp";
+    case SpecialInstOpcode::X86_CPUID:
+      return "cpuid";
+    case SpecialInstOpcode::X86_TPAUSE:
+    case SpecialInstOpcode::X86_TPAUSE_REX:
+      return "tpause";
+    case SpecialInstOpcode::X86_UMWAIT:
+    case SpecialInstOpcode::X86_UMWAIT_REX:
+      return "umwait";
+    default:
+      return "???";
+  }
+}
+
+void ReplayTask::validate_regs_at_instruction_trap() {
+  if (!session().done_initial_exec() || seen_sched_in_syscallbuf_syscall_hook) {
+    return;
+  }
+  ASSERT(this, is_x86ish(arch()));
+
+  const Registers& rec_regs = current_trace_frame().regs();
+  Registers r = regs();
+  SpecialInstOpcode opcode = special_instruction_at(this, r.ip()).opcode;
+  // Emulate the instruction with the outputs from the trace, i.e. exactly
+  // what try_handle_trapped_instruction did.
+  switch (opcode) {
+    case SpecialInstOpcode::X86_RDTSC:
+    case SpecialInstOpcode::X86_RDTSCP:
+      // RDTSCP also writes TSC_AUX to ECX, but the recorder leaves ECX alone
+      // (see Registers::set_rdtsc_output), so ECX must match too.
+      r.set_ax(rec_regs.ax());
+      r.set_dx(rec_regs.dx());
+      break;
+    case SpecialInstOpcode::X86_CPUID:
+      r.set_ax(rec_regs.ax());
+      r.set_bx(rec_regs.bx());
+      r.set_cx(rec_regs.cx());
+      r.set_dx(rec_regs.dx());
+      break;
+    case SpecialInstOpcode::X86_TPAUSE:
+    case SpecialInstOpcode::X86_TPAUSE_REX:
+    case SpecialInstOpcode::X86_UMWAIT:
+    case SpecialInstOpcode::X86_UMWAIT_REX:
+      r.set_flags((r.flags() & ~X86_ALL_ARITH_FLAGS) |
+                  (rec_regs.flags() & X86_ALL_ARITH_FLAGS));
+      break;
+    default:
+      ASSERT(this, false) << "Replaying `" << current_trace_frame().event()
+                          << "': no trapped instruction at " << r.ip()
+                          << " (recorded ip after it " << rec_regs.ip()
+                          << ")";
+  }
+  r.set_ip(r.ip() + special_instruction_len(opcode));
+
+  Registers::Comparison comparison = r.compare_with(rec_regs);
+  ASSERT(this, !comparison.mismatch_count)
+      << "Mismatched registers at trapped " << trapped_instruction_name(opcode)
+      << ", replay vs rec: " << comparison;
 }
 
 const TraceFrame& ReplayTask::current_trace_frame() const {

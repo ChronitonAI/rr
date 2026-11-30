@@ -54,6 +54,14 @@ RemixCommand RemixCommand::singleton(
     "                            has them\n"
     " --force-trace-sse4a        pretend that the trace's CPUID records\n"
     "                            report SSE4a\n"
+    " --perturb-signal-registers, --perturb-trap-registers,\n"
+    " --perturb-syscallbuf-record\n"
+    "                            (for testing) make the replay diverge by\n"
+    "                            changing RSI before replaying a\n"
+    "                            deterministic signal or at a trapped\n"
+    "                            instruction, or by changing the syscall\n"
+    "                            number of the first record of a syscall\n"
+    "                            buffer flush\n"
     "  -g, --goto=<EVENT-NUM>    start remix before EVENT-NUM\n"
     "  -i, --init-cookie=<N>     pass N to remix_init\n"
     "  -q, --no-redirect-output  don't replay writes to stdout/stderr\n"
@@ -112,7 +120,10 @@ static bool parse_remix_arg(std::vector<std::string>& args, RemixFlags& flags) {
                                         { 3, "export-checkpoints", HAS_PARAMETER },
                                         { 4, "import-checkpoint", HAS_PARAMETER },
                                         { 5, "force-emulate-sse4a", NO_PARAMETER },
-                                        { 6, "force-trace-sse4a", NO_PARAMETER }
+                                        { 6, "force-trace-sse4a", NO_PARAMETER },
+                                        { 7, "perturb-signal-registers", NO_PARAMETER },
+                                        { 8, "perturb-trap-registers", NO_PARAMETER },
+                                        { 9, "perturb-syscallbuf-record", NO_PARAMETER }
   };
   ParsedOption opt;
   if (!Command::parse_option(args, options, &opt)) {
@@ -182,6 +193,15 @@ static bool parse_remix_arg(std::vector<std::string>& args, RemixFlags& flags) {
       break;
     case 6:
       flags.test_options.force_trace_sse4a = true;
+      break;
+    case 7:
+      flags.test_options.perturb_signal_registers = true;
+      break;
+    case 8:
+      flags.test_options.perturb_trap_registers = true;
+      break;
+    case 9:
+      flags.test_options.perturb_syscallbuf_record = true;
       break;
     default:
       DEBUG_ASSERT(0 && "Unknown option");
