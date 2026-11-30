@@ -225,6 +225,11 @@ static bool cpu_has_tzcnt() {
   return result;
 }
 
+static bool cpu_has_sse4a() {
+  static bool result = is_cpu_sse4a_enabled(all_cpuid_records());
+  return result;
+}
+
 RemixModule::RemixModule(ReplayTask* t, const MemoryRange& mem,
                          const string& path, shared_ptr<RemixToolHost> host,
                          intptr_t cookie, RemixTestOptions test_options)
@@ -233,6 +238,7 @@ RemixModule::RemixModule(ReplayTask* t, const MemoryRange& mem,
       mem_end(mem.end()),
       last_saved_before_write_data(0),
       last_saved_before_write_data_len(0),
+      test_options_(test_options),
       last_stop_reason(STOPPED_NULL),
       need_to_call_did_fork_child(false),
       in_call(false) {
@@ -334,6 +340,13 @@ RemixModule::RemixModule(ReplayTask* t, const MemoryRange& mem,
     if (t->session().remix_needs_xsave_emulation() || test_options.force_emulate_xsave_region_layout_difference) {
       flags |= REMIX_INIT_CORRECT_XSAVE_REGION_LAYOUT;
     }
+    // A recording without SSE4a can't have executed SSE4a instructions, so
+    // only a trace with SSE4a replayed on a CPU without it needs emulation.
+    bool has_sse4a = !test_options.force_emulate_sse4a && cpu_has_sse4a();
+    if (!has_sse4a && (test_options.force_trace_sse4a ||
+        is_cpu_sse4a_enabled(t->session().trace_reader().cpuid_records()))) {
+      flags |= REMIX_INIT_EMULATE_SSE4A;
+    }
 
     init_cookie = call(t, init_fn, &remix_uid, free_start(), free_end(), cookie,
                        flags,
@@ -394,6 +407,7 @@ RemixModule::RemixModule(const RemixModule& other)
       last_saved_before_write_data_len(other.last_saved_before_write_data_len),
       module_flags(other.module_flags),
       init_cookie(other.init_cookie),
+      test_options_(other.test_options_),
       last_stop_reason(other.last_stop_reason),
       need_to_call_did_fork_child(true),
       in_call(false) {
@@ -799,9 +813,13 @@ bool RemixModule::try_handle_segfault(ReplayTask* t,
     // If the trace was recorded with CPUID faulting, we should never do this
     // because we should always stop at CPUID instructions before executing them.
     ASSERT(t, !t->session().trace_reader().uses_cpuid_faulting());
+    uint32_t leaf = t->regs().ax();
     t->session().handle_unrecorded_cpuid_fault(t,
       ReplaySession::StepConstraints(RUN_CONTINUE));
     Registers regs = t->regs();
+    if (test_options_.force_trace_sse4a && leaf == CPUID_INTELFEATURES) {
+      regs.set_cx(regs.cx() | SSE4A_FEATURE_FLAG);
+    }
     regs.set_ip(regs.r8());
     t->set_regs(regs);
     return true;
