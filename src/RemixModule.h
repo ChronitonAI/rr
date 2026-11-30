@@ -54,10 +54,20 @@ struct RemixTestOptions {
   // Treat the trace's CPUID records as reporting SSE4a, including in the
   // results of CPUID instructions that weren't recorded.
   bool force_trace_sse4a : 1;
+  // The following make the replay diverge in a controlled way, to test that
+  // ReplaySession notices.
+  // Flip a bit of RSI before executing towards a recorded deterministic
+  // signal.
+  bool perturb_signal_registers : 1;
+  // Flip a bit of RSI when stopped at a trapped instruction (e.g. RDTSC).
+  bool perturb_trap_registers : 1;
+  // Change the syscall number of the first record of each replayed syscall
+  // buffer flush.
+  bool perturb_syscallbuf_record : 1;
 };
 
 const RemixTestOptions DEFAULT_TEST_OPTIONS =
-    RemixTestOptions { false, false, false, false, false };
+    RemixTestOptions { false, false, false, false, false, false, false, false };
 
 /**
  * A RemixModule represents a remix tool loaded into the address space of
@@ -248,6 +258,17 @@ public:
 
   StopReason last_remix_execute_stop_reason() const { return last_stop_reason; }
 
+  /**
+   * Call after execute_to_target stopped without reaching its target. If it
+   * passed the target ip with the target tick count, but with registers that
+   * didn't match the target registers, the replay diverged: fail with a
+   * message saying what differed. |what| says what remix did instead of
+   * stopping there.
+   */
+  void check_target_mismatch(ReplayTask* t, const std::string& what) const;
+
+  const RemixTestOptions& test_options() const { return test_options_; }
+
   void set_log_modules(ReplayTask* t, uint32_t modules);
 
   intptr_t init_cookie_returned() const { return init_cookie; }
@@ -350,6 +371,8 @@ private:
   remote_ptr<uint64_t> remix_rcb;
   remote_ptr<uint8_t> remix_target_registers;
   remote_ptr<uint64_t> remix_target_rcb;
+  remote_ptr<uint8_t> remix_target_mismatch;
+  remote_ptr<uint8_t> remix_target_mismatch_registers;
   remote_ptr<RemixSighandlerState> remix_sighandler_state;
   remote_ptr<remote_code_ptr> remix_crash_handler;
   remote_ptr<bool> remix_enable_stack_extension;

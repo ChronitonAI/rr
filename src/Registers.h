@@ -405,6 +405,9 @@ public:
   uintptr_t dx() const { return RR_GET_REG_X86(edx, rdx); }
   bool set_dx(uintptr_t value) { return RR_SET_REG_X86(edx, rdx, value); }
 
+  uintptr_t bx() const { return RR_GET_REG_X86(ebx, rbx); }
+  bool set_bx(uintptr_t value) { return RR_SET_REG_X86(ebx, rbx, value); }
+
   uintptr_t bp() const { return RR_GET_REG_X86(ebp, rbp); }
 
   uintptr_t flags() const { return RR_GET_REG_X86(eflags, eflags); };

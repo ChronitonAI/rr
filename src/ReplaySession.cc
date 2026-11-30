@@ -323,6 +323,7 @@ ReplaySession::ReplaySession(const ReplaySession& other)
       trace_in(other.trace_in),
       trace_frame(other.trace_frame),
       current_step(other.current_step),
+      recorded_syscallbuf_records(other.recorded_syscallbuf_records),
       ticks_at_start_of_event(other.ticks_at_start_of_event),
       cpuid_bug_detector(other.cpuid_bug_detector),
       last_siginfo_(other.last_siginfo_),
@@ -1088,6 +1089,29 @@ static bool is_same_execution_point(ReplayTask* t, const Registers& rec_regs,
 }
 
 /**
+ * remix stopped at an instruction that raises a signal under rr (e.g. RDTSC
+ * or HLT) instead of reaching the target of an execute_to_target. If it
+ * passed the target ip with the target tick count but different registers,
+ * report that.
+ */
+static void report_remix_target_missed(ReplayTask* t) {
+  stringstream what;
+  what << "remix stopped at an instruction that raises a signal at "
+       << t->ip();
+  t->vm()->remix_module()->check_target_mismatch(t, what.str());
+}
+
+/**
+ * For testing that we notice divergence: change a register as if remix had
+ * computed a wrong value.
+ */
+static void perturb_registers_for_testing(ReplayTask* t) {
+  Registers r = t->regs();
+  r.set_si(r.si() ^ 1);
+  t->set_regs(r);
+}
+
+/**
  * Run execution forwards for |t| until |ticks| is reached, and the $ip
  * reaches the recorded $ip.  Return COMPLETE if successful or INCOMPLETE if an
  * unhandled interrupt occurred.  |sig| is the pending signal to be
@@ -1141,6 +1165,9 @@ Completion ReplaySession::emulate_async_signal(
     if (stop_reason == STOPPED_SINGLESTEP ||
         stop_reason == STOPPED_BREAKPOINT) {
       return INCOMPLETE;
+    }
+    if (stop_reason != STOPPED_NORMALLY) {
+      report_remix_target_missed(t);
     }
     ASSERT(t, stop_reason == STOPPED_NORMALLY);
     if (!in_syscallbuf) {
@@ -1532,7 +1559,8 @@ Completion ReplaySession::emulate_deterministic_signal(
           return INCOMPLETE;
         }
         if (t->tick_count() == trace_frame.ticks()) {
-          // XXX what if we aren't in the right state yet???
+          // validate_regs_at_instruction_trap checks that we're in the right
+          // state.
           break;
         }
         // It's remotely possible that we stop at the desired IP but it's
@@ -1541,13 +1569,38 @@ Completion ReplaySession::emulate_deterministic_signal(
         ASSERT(t, stop_reason == STOPPED_NORMALLY)
           << "Execution diverged, got stop_reason " << stop_reason;
       }
+      // remix stopped at the trapped instruction without executing it.
+      // Before we take the registers after it from the trace, check that
+      // we're at the right instruction with the right registers.
+      if (t->vm()->remix_module()->test_options().perturb_trap_registers) {
+        perturb_registers_for_testing(t);
+      }
+      t->validate_regs_at_instruction_trap();
     } else {
+      if (t->vm()->remix_module()->test_options().perturb_signal_registers) {
+        perturb_registers_for_testing(t);
+      }
       stop_reason = t->vm()->remix_module()->execute_to_target(
           t, trace_frame.regs(), trace_frame.ticks(),
           remix_exec_mode(constraints));
-      if (stop_reason == STOPPED_BREAKPOINT ||
-          stop_reason == STOPPED_SINGLESTEP) {
+      if (stop_reason == STOPPED_BREAKPOINT) {
+        // If this was the tracee's own breakpoint instruction raising the
+        // recorded SIGTRAP, this is where the signal is raised. We'll find
+        // that we're at the target when we're called again, but only if the
+        // registers match, so check them now.
+        if (t->ip() == trace_frame.regs().ip() &&
+            t->tick_count() == trace_frame.ticks() &&
+            t->vm()->get_breakpoint_type_at_addr(
+                t->ip().undo_executed_bkpt(t->arch())) == BKPT_NONE) {
+          t->validate_regs();
+        }
         return INCOMPLETE;
+      }
+      if (stop_reason == STOPPED_SINGLESTEP) {
+        return INCOMPLETE;
+      }
+      if (stop_reason != STOPPED_NORMALLY) {
+        report_remix_target_missed(t);
       }
     }
   } else {
@@ -1630,8 +1683,68 @@ void ReplaySession::prepare_syscallbuf_records(ReplayTask* t, Ticks ticks) {
   current_step.flush.stop_breakpoint_offset = recorded_hdr.num_rec_bytes / 8;
   current_step.flush.recorded_ticks = ticks;
 
+  recorded_syscallbuf_records.clear();
+  if (t->remix_execution_enabled()) {
+    recorded_syscallbuf_records.assign(
+        buf.data.begin() + hdr_size,
+        buf.data.begin() + hdr_size + recorded_hdr.num_rec_bytes);
+  }
+
   LOG(debug) << "Prepared " << (uint32_t)recorded_hdr.num_rec_bytes
              << " bytes of syscall records";
+}
+
+static string syscallbuf_record_string(const syscallbuf_record& rec,
+                                       SupportedArch arch) {
+  stringstream s;
+  s << "syscallno=" << rec.syscallno << " ("
+    << syscall_name(rec.syscallno, arch) << ") desched=" << (int)rec.desched
+    << " replay_assist=" << (int)rec.replay_assist << " size=" << rec.size;
+  return s.str();
+}
+
+/**
+ * When remix executes the tracee, check that the syscall buffer records that
+ * the replay just wrote match the recorded ones. The tracee's syscallbuf code
+ * writes each record's header (syscall number, flags, size) itself; only the
+ * result and output data come from the trace. So a replay that diverges into
+ * a different buffered syscall (or one with output of a different size) shows
+ * up here, even if nothing else about the syscall is checked.
+ */
+void ReplaySession::check_syscallbuf_records(ReplayTask* t) {
+  if (recorded_syscallbuf_records.empty()) {
+    return;
+  }
+  size_t size = recorded_syscallbuf_records.size();
+  remote_ptr<uint8_t> records =
+      t->syscallbuf_child.cast<uint8_t>() + syscallbuf_hdr_size();
+  if (t->vm()->remix_module()->test_options().perturb_syscallbuf_record) {
+    // For testing: pretend the replay wrote a different syscall number.
+    auto syscallno = REMOTE_PTR_FIELD(records.cast<syscallbuf_record>(),
+                                      syscallno);
+    t->write_mem(syscallno, (uint16_t)(t->read_mem(syscallno) ^ 1));
+  }
+  vector<uint8_t> replayed(size);
+  t->read_bytes_helper(records, size, replayed.data());
+  const size_t header_start = offsetof(syscallbuf_record, syscallno);
+  int index = 0;
+  for (size_t offset = 0; offset + sizeof(syscallbuf_record) <= size;
+       ++index) {
+    syscallbuf_record rec;
+    memcpy(&rec, recorded_syscallbuf_records.data() + offset, sizeof(rec));
+    syscallbuf_record replayed_rec;
+    memcpy(&replayed_rec, replayed.data() + offset, sizeof(replayed_rec));
+    ASSERT(t, !memcmp(reinterpret_cast<uint8_t*>(&rec) + header_start,
+                      reinterpret_cast<uint8_t*>(&replayed_rec) + header_start,
+                      sizeof(rec) - header_start))
+        << "Mismatched syscallbuf record " << index << " at offset " << offset
+        << ": replay " << syscallbuf_record_string(replayed_rec, t->arch())
+        << ", rec " << syscallbuf_record_string(rec, t->arch());
+    ASSERT(t, rec.size >= sizeof(rec))
+        << "Invalid recorded syscallbuf record size " << rec.size;
+    offset += stored_record_size(rec.size);
+  }
+  recorded_syscallbuf_records.clear();
 }
 
 #define PRELOAD_GLOBALS_FIELD_AFTER_SYSCALLBUF_FDS_DISABLED(t, f) \
@@ -1835,6 +1948,7 @@ Completion ReplaySession::flush_syscallbuf(ReplayTask* t,
         skip_next_execution_event = true;
       }
       maybe_handle_rseq(t);
+      check_syscallbuf_records(t);
       t->apply_all_data_records_from_trace();
       return COMPLETE;
     }

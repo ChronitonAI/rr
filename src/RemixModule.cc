@@ -308,6 +308,9 @@ RemixModule::RemixModule(ReplayTask* t, const MemoryRange& mem,
   remix_rcb = find_symbol("remix_rcb").cast<uint64_t>();
   remix_target_registers = find_symbol("remix_target_registers").cast<uint8_t>();
   remix_target_rcb = find_symbol("remix_target_rcb").cast<uint64_t>();
+  remix_target_mismatch = find_symbol("remix_target_mismatch").cast<uint8_t>();
+  remix_target_mismatch_registers =
+      find_symbol("remix_target_mismatch_registers").cast<uint8_t>();
   remix_sighandler_state = find_symbol("remix_sighandler_state").cast<RemixSighandlerState>();
   remix_crash_handler = find_symbol("remix_crash_handler").cast<remote_code_ptr>();
   remix_enable_stack_extension = find_symbol("remix_enable_stack_extension").cast<bool>();
@@ -397,6 +400,8 @@ RemixModule::RemixModule(const RemixModule& other)
       remix_rcb(other.remix_rcb),
       remix_target_registers(other.remix_target_registers),
       remix_target_rcb(other.remix_target_rcb),
+      remix_target_mismatch(other.remix_target_mismatch),
+      remix_target_mismatch_registers(other.remix_target_mismatch_registers),
       remix_sighandler_state(other.remix_sighandler_state),
       remix_crash_handler(other.remix_crash_handler),
       remix_enable_stack_extension(other.remix_enable_stack_extension),
@@ -637,6 +642,36 @@ static int64_t read_watch(ReplayTask* t) {
   return ok ? val : -1234;
 }
 
+void RemixModule::check_target_mismatch(ReplayTask* t,
+                                        const string& what) const {
+  if (!remix_target_mismatch || !t->read_mem(remix_target_mismatch)) {
+    return;
+  }
+  vector<uint8_t> raw_reg = t->regs().get_ptrace_for_arch(t->arch());
+  Registers mismatch_regs = t->regs();
+  t->read_bytes_helper(remix_target_mismatch_registers, raw_reg.size(),
+                       raw_reg.data());
+  mismatch_regs.set_from_ptrace_for_arch(t->arch(), raw_reg.data(),
+                                         raw_reg.size());
+  Registers target_regs = t->regs();
+  t->read_bytes_helper(remix_target_registers, raw_reg.size(), raw_reg.data());
+  target_regs.set_from_ptrace_for_arch(t->arch(), raw_reg.data(),
+                                       raw_reg.size());
+  Ticks target_ticks = t->read_mem(remix_target_rcb);
+
+  stringstream comparison;
+  comparison << mismatch_regs.compare_with(target_regs);
+  // Registers::compare_with ignores the stack pointer, but remix doesn't.
+  if (mismatch_regs.sp() != target_regs.sp()) {
+    comparison << (comparison.tellp() > 0 ? ", " : "") << "rsp "
+               << mismatch_regs.sp() << " != " << target_regs.sp();
+  }
+  ASSERT(t, false) << "Mismatched registers at ip " << target_regs.ip()
+                   << " with tick count " << target_ticks
+                   << ", replay vs rec: " << comparison.str()
+                   << " (instead of stopping there, " << what << ")";
+}
+
 void RemixModule::handle_structured_remix_error(ReplayTask* t) const {
   auto remix_error_details = find_symbol("remix_error_details").cast<RemixErrorDetails>();
   if (!remix_error_details) {
@@ -750,6 +785,26 @@ intptr_t RemixModule::call_helper(ReplayTask* t, remote_code_ptr ip,
         break;
     }
     break;
+  }
+
+  if ((t->stop_sig() != SIGSEGV ||
+       t->regs().ip().register_value() != remix_call_return_address) &&
+      ip == execute_fn && (params[0] & STOP_AT_MASK) == STOP_AT_TARGET) {
+    switch (t->stop_sig()) {
+      case SIGSEGV:
+      case SIGBUS:
+      case SIGILL:
+      case SIGFPE:
+      case SIGTRAP: {
+        // We stop before an instruction that raises a recorded deterministic
+        // signal. If we got there with the wrong registers, we ran it instead.
+        stringstream what;
+        what << "remix ran into " << signal_name(t->stop_sig()) << " at "
+             << t->ip();
+        check_target_mismatch(t, what.str());
+        break;
+      }
+    }
   }
 
   // Check that we exited with a SIGSEGV caused by returning from the function.

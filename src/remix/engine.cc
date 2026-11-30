@@ -48,6 +48,8 @@ app_pc pending_fip;
 uint64_t extra_rflags;
 struct user_regs_struct remix_target_registers;
 uint64_t remix_target_rcb;
+struct user_regs_struct remix_target_mismatch_registers;
+uint8_t remix_target_mismatch;
 uint8_t remix_enable_stack_extension;
 RemixSighandlerState remix_sighandler_state;
 void* remix_crash_handler;
@@ -633,7 +635,7 @@ void resurrect_saved_fragments() {
 
 RRPageSyscall remix_rr_page_syscalls[REMIX_MAX_RR_PAGE_SYSCALLS];
 
-int match_registers() {
+static int match_registers_internal() {
   remix_assert(remix_rcb == remix_target_rcb);
 
   auto& r1 = remix_registers;
@@ -683,6 +685,23 @@ int match_registers() {
   // it probably won't happen.
   remix_log(REMIX_LOG_EXEC, "match_registers matched");
   return 1;
+}
+
+int match_registers() {
+  if (match_registers_internal()) {
+    return 1;
+  }
+  if (!match_ignore_gp_regs &&
+      remix_registers.rip == remix_target_registers.rip) {
+    // We're at the target RIP with the target RCB but other registers don't
+    // match. Either the replay has diverged, or we'll get here again with
+    // the right registers (e.g. in a loop without conditional branches).
+    // Save the registers so that if we never reach the target and run into
+    // the signal we were supposed to stop before, rr can say what differed.
+    remix_target_mismatch_registers = remix_registers;
+    remix_target_mismatch = 1;
+  }
+  return 0;
 }
 
 static void notify_modified_ranges_for_event(ModifiedRangeAndProt* ranges,
@@ -1028,6 +1047,7 @@ StopReason remix_execute(uint32_t flags, ModifiedRangeAndProt* ranges,
   stop_flag = false;
   breakpoint_flag = false;
   sync_signal_flag = false;
+  remix_target_mismatch = 0;
 
   remix_log(REMIX_LOG_EXEC, "remix_execute pc=%p stop=%s singlestep=%s",
             (void*)remix_registers.rip, stop_mode_str(), singlestep_mode_str());

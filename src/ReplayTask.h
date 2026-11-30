@@ -68,6 +68,12 @@ public:
    *  current trace record.
    */
   void validate_regs(uint32_t flags = 0);
+  /** Assert that the current register values, at the instruction that the
+   *  current trace record (an EV_INSTRUCTION_TRAP) was recorded for, match
+   *  the values in the record once we emulate the instruction: everything
+   *  but the instruction's outputs, which come from the trace, must match.
+   */
+  void validate_regs_at_instruction_trap();
   const TraceFrame& current_trace_frame() const;
   FrameTime current_frame_time() const;
 
