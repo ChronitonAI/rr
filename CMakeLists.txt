@@ -1336,6 +1336,7 @@ set(BASIC_TESTS
   mremap_dontunmap
   mremap_grow
   mremap_grow_shared
+  mremap_jit
   mremap_non_page_size
   mremap_overwrite
   mremap_private_grow_under_map

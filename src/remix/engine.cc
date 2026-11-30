@@ -1147,6 +1147,15 @@ void wx_sighandler_internal() {
   mark_unresurrectable(invalidated_range.start, invalidated_range.end);
 }
 
+void restore_app_protection(app_pc start, app_pc end) {
+  InvalidateTranslatedCodeParam param = { false };
+  while ((start = Translation::find_write_protected_page(start, end)) < end) {
+    auto invalidated_range = Translation::remove_write_protection(start, &param);
+    mark_unresurrectable(invalidated_range.start, invalidated_range.end);
+    start = invalidated_range.end;
+  }
+}
+
 void engine_exit() {
   Translation::dump_translation_chain_lengths();
 }

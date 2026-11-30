@@ -228,6 +228,16 @@ public:
    */
   void notify_will_unmap(ReplayTask* t);
 
+  /**
+   * Call this before replaying a syscall that needs the pages in |range| to
+   * have the protection the application gave them, e.g. mremap, which fails
+   * with EFAULT unless its old range is a single kernel mapping. The module
+   * write-protects writable pages it executes code from, splitting kernel
+   * mappings; this gives the pages in |range| their write access back and
+   * drops their translations. Pending notifications are flushed first.
+   */
+  void restore_app_protection(ReplayTask* t, const MemoryRange& range);
+
   void notify_remix_apply_quirk(ReplayTask* t, RemixQuirk quirk, uintptr_t arg2 = 0, uintptr_t arg3 = 0, uintptr_t arg4 = 0, uintptr_t arg5 = 0);
 
   /**

@@ -96,6 +96,8 @@ We use a W^X model. We monitor `mprotect`, `mmap` and `mremap` calls; when pages
 
 Pages we have made read-only this way are still writable from the application's (and rr's) point of view, but not in the kernel's memory map. When rr checks its memory map against the kernel's (`--check-cached-mmaps`), it asks the module for these pages with `remix_find_write_protected_ranges`.
 
+Write-protecting pages behind the application's back splits the kernel's mappings, which some system calls notice: `mremap` fails with `EFAULT` unless its old range is a single mapping, and when it moves pages it moves their write protection too, to an address where our page map says nothing is write-protected. So before rr replays an `mremap`, it calls `remix_restore_app_protection` for the old range, which gives those pages their write access back and invalidates their translations. The unmap and map notifications that follow the `mremap` invalidate any translations at the old and new addresses.
+
 # Hints for writing tools
 
 Because rr is single-core only, only one thread in the replay can be running at a time so data races aren't a problem.

@@ -409,6 +409,52 @@ WriteProtectionRemovedRange Translation::remove_write_protection(app_pc fault_ad
   };
 }
 
+/* Returns the first page in [start_page, end_page) (relative to |node|) that
+   is PROT_WRITE_PROTECTED, or end_page if there is none. */
+static uintptr_t find_write_protected_page_via_trie(PageTrieNode* node,
+                                                    int level,
+                                                    uintptr_t start_page,
+                                                    uintptr_t end_page) {
+  uintptr_t level_bits = level * page_trie_fanout_bits;
+  for (int i = start_page >> level_bits; i < page_trie_fanout; ++i) {
+    uintptr_t entry_start = uintptr_t(i) << level_bits;
+    uintptr_t entry_end = uintptr_t(i + 1) << level_bits;
+    if (entry_start >= end_page) {
+      break;
+    }
+    if (level == 0) {
+      if (node->prot[i] & PROT_WRITE_PROTECTED) {
+        return entry_start;
+      }
+    } else if (node->children[i]) {
+      // All pages we write-protected have last-level entries in the trie.
+      uintptr_t in_node_start = max(start_page, entry_start) - entry_start;
+      uintptr_t in_node_end = min(end_page, entry_end) - entry_start;
+      uintptr_t page = find_write_protected_page_via_trie(
+          node->children[i], level - 1, in_node_start, in_node_end);
+      if (page < in_node_end) {
+        return entry_start + page;
+      }
+    }
+  }
+  return end_page;
+}
+
+app_pc Translation::find_write_protected_page(app_pc start, app_pc end) {
+  uintptr_t end_page =
+      min(uintptr_t(1) << trie_address_space_bits, uintptr_t(end)) >> page_bits;
+  uintptr_t start_page = uintptr_t(start) >> page_bits;
+  if (start_page >= end_page) {
+    return end;
+  }
+  uintptr_t page = find_write_protected_page_via_trie(
+      &page_map, page_trie_levels - 1, start_page, end_page);
+  if (page >= end_page) {
+    return end;
+  }
+  return max(start, (app_pc)(page << page_bits));
+}
+
 static void remove_all_write_protection_via_trie(PageTrieNode* node, int level,
                                                  uintptr_t node_addr) {
   if (level == 0) {

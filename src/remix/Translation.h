@@ -93,6 +93,11 @@ public:
    */
   static WriteProtectionRemovedRange remove_write_protection(app_pc fault_address, InvalidateTranslatedCodeParam* param);
   /**
+   * Returns the start of the first PROT_WRITE_PROTECTED page in [start, end),
+   * or |end| if there is none.
+   */
+  static app_pc find_write_protected_page(app_pc start, app_pc end);
+  /**
    * Called before the module is unloaded. Unprotect all PROT_WRITE_PROTECTED pages.
    */
   static void remove_all_write_protection();
