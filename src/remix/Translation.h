@@ -11,7 +11,9 @@
 #include "dr_api.h"
 
 #include "Assembler.h"
+#include "Vector.h"
 #include "fragment_stubs.h"
+#include "remix.h"
 
 typedef GeneratedCode* Fragment;
 
@@ -94,6 +96,13 @@ public:
    * Called before the module is unloaded. Unprotect all PROT_WRITE_PROTECTED pages.
    */
   static void remove_all_write_protection();
+  /**
+   * Appends to |ranges| the pages in [start, end) that we have made read-only
+   * while the application has them PROT_WRITE, merging adjacent pages into
+   * one range. |start| and |end| must be page-aligned.
+   */
+  static void find_write_protected(app_pc start, app_pc end,
+                                   Vector<RemixMemoryRange>* ranges);
   /**
    * Does not delete prot data.
    */

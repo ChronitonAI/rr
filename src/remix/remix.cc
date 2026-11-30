@@ -8,6 +8,7 @@
 #include "dr_api.h"
 
 #include "ToolHooks.h"
+#include "Vector.h"
 #include "engine.h"
 #include "mmap.h"
 #include "remix_util.h"
@@ -82,6 +83,28 @@ void remix_did_fork_child(RemixAddressSpaceUid* uid, TraceFrameTime event) {
 void remix_will_unload() {
   AutoSaveRestoreState save_state;
   Translation::remove_all_write_protection();
+}
+
+RemixMemoryRange* remix_write_protected_ranges;
+
+static Vector<RemixMemoryRange>* write_protected_ranges;
+
+int remix_find_write_protected_ranges(const RemixMemoryRange* ranges,
+                                      int num_ranges) {
+  AutoSaveRestoreState save_state;
+  if (!write_protected_ranges) {
+    write_protected_ranges = new Vector<RemixMemoryRange>();
+  }
+  write_protected_ranges->clear();
+  for (int i = 0; i < num_ranges; ++i) {
+    Translation::find_write_protected((app_pc)ranges[i].start,
+                                      (app_pc)ranges[i].end,
+                                      write_protected_ranges);
+  }
+  remix_write_protected_ranges =
+      write_protected_ranges->size() ? &write_protected_ranges->first()
+                                     : nullptr;
+  return write_protected_ranges->size();
 }
 
 void remix_will_exit(pid_t rec_tid, uint32_t rec_tid_serial,

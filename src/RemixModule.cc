@@ -1222,6 +1222,38 @@ void RemixModule::notify_remix_apply_quirk(ReplayTask* t, RemixQuirk quirk, uint
   }
 }
 
+vector<MemoryRange> RemixModule::find_write_protected_ranges(
+    ReplayTask* t, const vector<MemoryRange>& ranges) const {
+  vector<MemoryRange> result;
+  remote_code_ptr find_fn =
+      find_code_symbol("remix_find_write_protected_ranges");
+  auto found_ptr = find_symbol("remix_write_protected_ranges").cast<uint64_t>();
+  if (!find_fn || !found_ptr) {
+    return result;
+  }
+  // Pass the ranges in batches so that they fit on the module's stack.
+  static const size_t max_batch_size = 1000;
+  for (size_t i = 0; i < ranges.size(); i += max_batch_size) {
+    vector<RemixMemoryRange> batch;
+    for (size_t j = i; j < min(ranges.size(), i + max_batch_size); ++j) {
+      batch.push_back(
+          { ranges[j].start().as_int(), ranges[j].end().as_int() });
+    }
+    intptr_t count = call(t, find_fn, batch, batch.size());
+    if (count <= 0) {
+      continue;
+    }
+    vector<RemixMemoryRange> found(count);
+    t->read_bytes_helper(remote_ptr<void>(t->read_mem(found_ptr)),
+                         found.size() * sizeof(found[0]), found.data());
+    for (auto& r : found) {
+      result.push_back(MemoryRange(remote_ptr<void>(r.start),
+                                   remote_ptr<void>(r.end)));
+    }
+  }
+  return result;
+}
+
 void RemixModule::flush_pending_state(ReplayTask* t) { flush_modified_ranges(t); }
 
 } // namespace rr
