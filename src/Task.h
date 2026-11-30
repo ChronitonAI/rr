@@ -37,6 +37,8 @@ class ScopedFd;
 class Session;
 class ThreadGroup;
 
+static const unsigned int NUM_X86_DEBUG_REGS = 8;
+
 enum CloneFlags {
   /**
    * The child gets a semantic copy of all parent resources (and

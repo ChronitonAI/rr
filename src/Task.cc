@@ -64,7 +64,6 @@ using namespace std;
 
 namespace rr {
 
-static const unsigned int NUM_X86_DEBUG_REGS = 8;
 static const unsigned int NUM_X86_WATCHPOINTS = 4;
 
 Task::Task(Session& session, pid_t _tid, pid_t _rec_tid, uint32_t serial,
@@ -606,7 +605,12 @@ static void ptrace_syscall_exit_legacy_arch(Task* t, Task* tracee, const Registe
         size_t regno =
             (addr - offsetof(typename Arch::user, u_debugreg[0])) /
             sizeof(data);
-        tracee->set_x86_debug_reg(regno, data);
+        if (ReplaySession* replay = t->session().as_replay()) {
+          replay->set_ptracer_x86_debug_reg(static_cast<ReplayTask*>(tracee),
+                                            regno, data);
+        } else {
+          tracee->set_x86_debug_reg(regno, data);
+        }
       }
       break;
     }
@@ -884,6 +888,13 @@ void Task::on_syscall_exit_arch(int syscallno, const Registers& regs) {
             }
             case NT_ARM_HW_WATCH:
             case NT_ARM_HW_BREAK: {
+              if (session().is_replaying()) {
+                // Replay doesn't program the hardware breakpoints and
+                // watchpoints that a ptracer sets. Their traps are replayed
+                // like asynchronous signals (see
+                // treat_signal_event_as_deterministic() in ReplaySession.cc).
+                break;
+              }
               auto set = ptrace_get_regs_set<Arch>(
                   this, regs, offsetof(ARM64Arch::user_hwdebug_state, dbg_regs[0]));
               ASSERT(this, set.size() >= sizeof(int));
