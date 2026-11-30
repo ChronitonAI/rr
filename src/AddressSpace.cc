@@ -1873,6 +1873,16 @@ void AddressSpace::verify(Task* t) const {
 
   LOG(debug) << "Verifying address space for task " << t->tid;
 
+  // Ignore the remix module's memory: the kernel has mappings there that we
+  // don't track (the module maps memory for its own use), and the ones we do
+  // track (see RemixModule::map_segments) are not part of the application's
+  // address space. The module's memory range includes unmapped guard pages,
+  // so its mappings are never merged with application mappings.
+  MemoryRange remix_range;
+  if (remix_module_) {
+    remix_range = remix_module_->memory_range();
+  }
+
   MemoryMap::const_iterator mem_it = mem.begin();
   bool ok = false;
   // Must pass ok parameter otherwise KernelMapIterator constructor will become
@@ -1883,32 +1893,51 @@ void AddressSpace::verify(Task* t) const {
     LOG(debug) << "Task " << t->tid << " exited unexpectedly, ignoring";
     return;
   }
-  while (!kernel_it.at_end() && mem_it != mem.end()) {
-    KernelMapping km = kernel_it.current();
-    ++kernel_it;
+  // Each of these sets |*m| to the next mapping outside the remix module's
+  // memory, merged with all the adjacent mappings it can be merged with, and
+  // returns false if there is none.
+  auto next_kernel_mapping = [&](KernelMapping* m) -> bool {
     while (!kernel_it.at_end()) {
-      KernelMapping next_km = kernel_it.current();
-      if (!try_merge_adjacent(&km, next_km)) {
-        break;
-      }
+      *m = kernel_it.current();
       ++kernel_it;
+      while (!kernel_it.at_end() &&
+             try_merge_adjacent(m, kernel_it.current())) {
+        ++kernel_it;
+      }
+      if (!remix_range.contains(*m)) {
+        return true;
+      }
     }
-
-    if (remix_module_ && remix_module_->memory_range().contains(km)) {
-      // Ignore remix module memory.
-      continue;
-    }
-
-    KernelMapping vm = mem_it->second.map;
-    ++mem_it;
-    while (mem_it != mem.end() && try_merge_adjacent(&vm, mem_it->second.map)) {
+    return false;
+  };
+  auto next_cached_mapping = [&](KernelMapping* m) -> bool {
+    while (mem_it != mem.end()) {
+      *m = mem_it->second.map;
       ++mem_it;
+      while (mem_it != mem.end() && try_merge_adjacent(m, mem_it->second.map)) {
+        ++mem_it;
+      }
+      if (!remix_range.contains(*m)) {
+        return true;
+      }
     }
+    return false;
+  };
 
+  while (true) {
+    KernelMapping km;
+    KernelMapping vm;
+    bool have_km = next_kernel_mapping(&km);
+    bool have_vm = next_cached_mapping(&vm);
+    if (!have_km && !have_vm) {
+      break;
+    }
+    ASSERT(t, have_km) << "\nCached mapping " << vm
+                       << " not in kernel's mappings";
+    ASSERT(t, have_vm) << "\nKernel mapping " << km
+                       << " not in cached mappings";
     assert_segments_match(t, vm, km);
   }
-
-  ASSERT(t, kernel_it.at_end() && mem_it == mem.end());
 }
 
 // Just a place that rr's AutoSyscall functionality can use as a syscall
