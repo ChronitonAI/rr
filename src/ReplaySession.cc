@@ -404,6 +404,11 @@ ReplaySession::shr_ptr ReplaySession::clone(ExposeEmuFsFiles expose_emufs_files)
   return session;
 }
 
+void ReplaySession::set_ptracer_x86_debug_reg(ReplayTask*, size_t, uintptr_t) {
+  // Replay finds the traps of a ptracer's breakpoints and watchpoints like
+  // asynchronous signals (see treat_signal_event_as_deterministic()).
+}
+
 /**
  * Return true if it's possible/meaningful to make a checkpoint at the
  * |frame| that |t| will replay.
@@ -1482,6 +1487,14 @@ static bool treat_signal_event_as_deterministic(const SignalEvent& ev) {
   if (ev.siginfo.si_signo == SIGSEGV && ev.siginfo.si_code == SEGV_PKUERR) {
     // We don't set up memory protection key state, so pkey-triggered signals
     // won't happen.
+    return false;
+  }
+  if (ev.siginfo.si_signo == SIGTRAP &&
+      (ev.siginfo.si_code == TRAP_HWBKPT || ev.siginfo.si_code == TRAP_TRACE)) {
+    // A ptracer's hardware breakpoint or watchpoint trap: TRAP_HWBKPT, or
+    // TRAP_TRACE when it coincides with a singlestep (other singlestep traps
+    // are recorded as nondeterministic). We don't program the ptracer's
+    // debug registers, so these traps won't happen.
     return false;
   }
   return ev.deterministic == DETERMINISTIC_SIG;

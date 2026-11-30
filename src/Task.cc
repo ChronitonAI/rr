@@ -606,7 +606,12 @@ static void ptrace_syscall_exit_legacy_arch(Task* t, Task* tracee, const Registe
         size_t regno =
             (addr - offsetof(typename Arch::user, u_debugreg[0])) /
             sizeof(data);
-        tracee->set_x86_debug_reg(regno, data);
+        if (ReplaySession* replay = t->session().as_replay()) {
+          replay->set_ptracer_x86_debug_reg(static_cast<ReplayTask*>(tracee),
+                                            regno, data);
+        } else {
+          tracee->set_x86_debug_reg(regno, data);
+        }
       }
       break;
     }
@@ -884,6 +889,11 @@ void Task::on_syscall_exit_arch(int syscallno, const Registers& regs) {
             }
             case NT_ARM_HW_WATCH:
             case NT_ARM_HW_BREAK: {
+              if (session().is_replaying()) {
+                // Replay finds these traps like asynchronous signals (see
+                // treat_signal_event_as_deterministic()).
+                break;
+              }
               auto set = ptrace_get_regs_set<Arch>(
                   this, regs, offsetof(ARM64Arch::user_hwdebug_state, dbg_regs[0]));
               ASSERT(this, set.size() >= sizeof(int));

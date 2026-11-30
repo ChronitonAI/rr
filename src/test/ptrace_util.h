@@ -64,6 +64,27 @@
 #define PTRACE_SYSEMU_SINGLESTEP 32
 #endif
 
+#ifndef TRAP_TRACE
+#define TRAP_TRACE 2
+#endif
+#ifndef TRAP_HWBKPT
+#define TRAP_HWBKPT 4
+#endif
+
+#if defined(__i386__) || defined(__x86_64__)
+/* DR7: local enable of DRi, its type and its length */
+#define DR7_ENABLE(i) (1UL << (2 * (i)))
+#define DR7_TYPE(i, type) ((unsigned long)(type) << (16 + 4 * (i)))
+#define DR7_LEN(i, len) ((unsigned long)(len) << (18 + 4 * (i)))
+#define DR7_TYPE_EXEC 0
+#define DR7_TYPE_WRITE 1
+#define DR7_TYPE_RW 3
+#define DR7_LEN_1 0
+#define DR7_LEN_4 3
+#define DR7_SLOT(i, type, len)                                                 \
+  (DR7_ENABLE(i) | DR7_TYPE(i, type) | DR7_LEN(i, len))
+#endif
+
 void ptrace_getregs(pid_t child, struct user_regs_struct *regs) {
 #ifdef PTRACE_GETREGS
   test_assert(0 == ptrace(PTRACE_GETREGS, child, NULL, regs));
@@ -81,6 +102,26 @@ void ptrace_setregs(pid_t child, struct user_regs_struct *regs) {
   test_assert(0 == ptrace(PTRACE_SETREGSET, child, NT_PRSTATUS, &iov));
 #endif
 }
+
+#if defined(__i386__) || defined(__x86_64__)
+static size_t x86_debug_reg_offset(int i) {
+  return offsetof(struct user, u_debugreg) +
+         i * sizeof(((struct user*)0)->u_debugreg[0]);
+}
+
+void ptrace_poke_x86_debug_reg(pid_t child, int i, uintptr_t value) {
+  test_assert(0 == ptrace(PTRACE_POKEUSER, child,
+                          (void*)x86_debug_reg_offset(i), (void*)value));
+}
+
+uintptr_t ptrace_peek_x86_debug_reg(pid_t child, int i) {
+  long value;
+  errno = 0;
+  value = ptrace(PTRACE_PEEKUSER, child, (void*)x86_debug_reg_offset(i), NULL);
+  test_assert(errno == 0);
+  return value;
+}
+#endif
 
 void ptrace_change_syscall(pid_t child, struct user_regs_struct *regs, int new_syscall)
 {

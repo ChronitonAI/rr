@@ -210,6 +210,12 @@ public:
    */
   DiversionSession::shr_ptr clone_diversion();
 
+  /**
+   * Call this when |t|'s ptracer sets x86 debug register |regno| of |t| to
+   * |value|.
+   */
+  void set_ptracer_x86_debug_reg(ReplayTask* t, size_t regno, uintptr_t value);
+
   EmuFs& emufs() const { return *emu_fs; }
 
   TraceReader& trace_reader() { return trace_in; }
