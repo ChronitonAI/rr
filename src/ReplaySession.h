@@ -385,6 +385,17 @@ public:
   // Unload all remix modules
   void unload_remix();
 
+  /**
+   * Set x86 debug register |regno| of |t| to |value|, as |t|'s ptracer did.
+   */
+  void set_ptracer_x86_debug_reg(ReplayTask* t, size_t regno, uintptr_t value);
+  /**
+   * Call these when remix starts or stops executing |t|. They move the
+   * values of |t|'s debug registers into its emulated ones and back.
+   */
+  void will_start_remix_execution(ReplayTask* t);
+  void did_stop_remix_execution(ReplayTask* t);
+
   bool remix_needs_xsave_emulation() const { return remix_needs_xsave_emulation_; }
 
   virtual BindCPU cpu_binding() const override;

@@ -1408,6 +1408,7 @@ set(BASIC_TESTS
   x86/ptrace_exec32
   ptrace_exec_multithreaded
   ptrace_group_stop
+  x86/ptrace_hw_traps
   ptrace_interrupt_syscall
   ptrace_kill_grandtracee
   ptrace_restart_syscall

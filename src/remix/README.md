@@ -46,6 +46,10 @@ Stopping when the next syscall instruction is entered is easy. Syscall instructi
 
 For the other cases, we ensure there are no fragments containing the given PC except for one fragment starting at the given PC: any fragment covering code before the PC must end at the PC. The fragment starting at the given PC starts by computing whether the stopping condition has been reached; if it has, it sets the "stopped" flag and exits immediately with no other side effects, otherwise it continues.
 
+## Hardware breakpoints and watchpoints
+
+A tracee that is a ptracer can set its tracee's debug registers. The hardware can't trigger those breakpoints and watchpoints at the right points while translated code runs, so while remix executes a task, rr keeps the values the ptracer set in the `ReplayTask` and leaves the thread's real debug registers clear. The resulting SIGTRAPs are replayed with `STOP_AT_TARGET`, like other signals: we stop at the first point with the recorded registers and RCB count, which is before the instruction for an execute breakpoint and after the access (possibly between two iterations of a repeating string instruction) for a watchpoint. If the task passed through the same registers and RCB count earlier without trapping (only memory differed), we stop there, too early.
+
 ## Preconditions
 
 On entry to a fragment:

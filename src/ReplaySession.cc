@@ -387,6 +387,67 @@ void ReplaySession::unload_remix() {
   }
 }
 
+void ReplaySession::set_ptracer_x86_debug_reg(ReplayTask* t, size_t regno,
+                                              uintptr_t value) {
+  if (t->vm()->remix_module()) {
+    // Translated code can't trigger hardware breakpoints and watchpoints at
+    // the right points, so we leave the debug registers clear while remix
+    // executes |t|. We replay their traps from the recorded registers and
+    // ticks instead (see emulate_deterministic_signal()).
+    t->emulated_x86_debug_regs()[regno] = value;
+  } else {
+    t->set_x86_debug_reg(regno, value);
+  }
+}
+
+void ReplaySession::will_start_remix_execution(ReplayTask* t) {
+  if (!is_x86ish(t->arch())) {
+    return;
+  }
+  auto& regs = t->emulated_x86_debug_regs();
+  for (size_t i = 0; i < NUM_X86_DEBUG_REGS; ++i) {
+    regs[i] = t->get_debug_reg(i);
+  }
+  // Disable everything before clearing the addresses. Leave registers that
+  // are already clear alone.
+  if (regs[7]) {
+    t->set_x86_debug_reg(7, 0);
+  }
+  for (size_t i = 0; i < NUM_X86_WATCHPOINTS; ++i) {
+    if (regs[i]) {
+      t->set_x86_debug_reg(i, 0);
+    }
+  }
+  t->set_x86_debug_reg(6, 0);
+}
+
+void ReplaySession::did_stop_remix_execution(ReplayTask* t) {
+  if (!is_x86ish(t->arch())) {
+    return;
+  }
+  auto& regs = t->emulated_x86_debug_regs();
+  // As in Task::set_debug_regs(), enable every breakpoint whose address we're
+  // going to set with size 1 first, to avoid the kernel bug described there.
+  uintptr_t dr7 = 0;
+  for (size_t i = 0; i < NUM_X86_WATCHPOINTS; ++i) {
+    if (regs[i]) {
+      dr7 |= uintptr_t(1) << (2 * i);
+    }
+  }
+  if (dr7) {
+    t->set_x86_debug_reg(7, dr7);
+    for (size_t i = 0; i < NUM_X86_WATCHPOINTS; ++i) {
+      if (regs[i]) {
+        t->set_x86_debug_reg(i, regs[i]);
+      }
+    }
+  }
+  if (dr7 || regs[7]) {
+    t->set_x86_debug_reg(7, regs[7]);
+  }
+  t->set_x86_debug_reg(6, regs[6]);
+}
+
 ReplaySession::shr_ptr ReplaySession::clone(ExposeEmuFsFiles expose_emufs_files) {
   LOG(debug) << "Deepforking ReplaySession " << this << " ...";
 
@@ -1513,6 +1574,13 @@ Completion ReplaySession::emulate_deterministic_signal(
     // it's slow and b) the async path can't handle IP being at an invalid
     // address so we can't set a breakpoint there. Those aren't an issue for
     // remix replay so we'll use the same approach as for async signals.
+    // This is also how we replay the SIGTRAPs of hardware breakpoints and
+    // watchpoints that a tracee's ptracer set: translated code can't trigger
+    // them, so the task's debug registers are not programmed while remix
+    // executes it (see set_ptracer_x86_debug_reg()). This finds such a trap at
+    // the first point with its recorded registers and ticks, so if the task
+    // was in that state earlier without trapping (only memory differed), we
+    // stop there, too early.
     StopReason stop_reason;
     if (EV_INSTRUCTION_TRAP == ev.type()) {
       // For the RDTSC/CPUID case the trace registers are for the state *after*
