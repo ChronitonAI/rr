@@ -111,6 +111,7 @@ Task::Task(Session& session, pid_t _tid, pid_t _rec_tid, uint32_t serial,
       was_reaped_(false),
       forgotten(false) {
   memset(&thread_locals, 0, sizeof(thread_locals));
+  memset(remix_debug_regs, 0, sizeof(remix_debug_regs));
 }
 
 ReplayTask* Task::as_replay() {
@@ -1346,6 +1347,10 @@ static ssize_t dr_user_word_offset(size_t i) {
 }
 
 uintptr_t Task::get_debug_reg(size_t regno) {
+  if (remix_execution_enabled()) {
+    DEBUG_ASSERT(regno < NUM_X86_DEBUG_REGS);
+    return remix_debug_regs[regno];
+  }
   errno = 0;
   long result =
       fallible_ptrace(PTRACE_PEEKUSER, dr_user_word_offset(regno), nullptr);
@@ -1356,13 +1361,63 @@ uintptr_t Task::get_debug_reg(size_t regno) {
 }
 
 bool Task::set_x86_debug_reg(size_t regno, uintptr_t value) {
+  if (remix_execution_enabled()) {
+    DEBUG_ASSERT(regno < NUM_X86_DEBUG_REGS);
+    remix_debug_regs[regno] = value;
+    return true;
+  }
   errno = 0;
   fallible_ptrace(PTRACE_POKEUSER, dr_user_word_offset(regno), (void*)value);
   return errno == ESRCH || errno == 0;
 }
 
 uintptr_t Task::x86_debug_status() {
+  if (remix_execution_enabled()) {
+    return remix_debug_regs[6];
+  }
   return fallible_ptrace(PTRACE_PEEKUSER, dr_user_word_offset(6), nullptr);
+}
+
+void Task::will_start_remix_execution() {
+  ASSERT(this, !remix_execution_enabled());
+  for (size_t i = 0; i < NUM_X86_DEBUG_REGS; ++i) {
+    remix_debug_regs[i] = get_debug_reg(i);
+  }
+  // Disable everything before clearing the addresses. Leave registers that
+  // are already clear alone.
+  if (remix_debug_regs[7]) {
+    set_x86_debug_reg(7, 0);
+  }
+  for (size_t i = 0; i < NUM_X86_WATCHPOINTS; ++i) {
+    if (remix_debug_regs[i]) {
+      set_x86_debug_reg(i, 0);
+    }
+  }
+  set_x86_debug_reg(6, 0);
+}
+
+void Task::did_stop_remix_execution() {
+  ASSERT(this, !remix_execution_enabled());
+  // As in set_x86_debug_regs(), enable every breakpoint whose address we're
+  // going to set with size 1 first, to avoid the kernel bug described there.
+  uintptr_t dr7 = 0;
+  for (size_t i = 0; i < NUM_X86_WATCHPOINTS; ++i) {
+    if (remix_debug_regs[i]) {
+      dr7 |= uintptr_t(1) << (2 * i);
+    }
+  }
+  if (dr7) {
+    set_x86_debug_reg(7, dr7);
+    for (size_t i = 0; i < NUM_X86_WATCHPOINTS; ++i) {
+      if (remix_debug_regs[i]) {
+        set_x86_debug_reg(i, remix_debug_regs[i]);
+      }
+    }
+  }
+  if (dr7 || remix_debug_regs[7]) {
+    set_x86_debug_reg(7, remix_debug_regs[7]);
+  }
+  set_x86_debug_reg(6, remix_debug_regs[6]);
 }
 #else
 #define FATAL_X86_ONLY() FATAL() << "Reached x86-only code path on non-x86 architecture";
@@ -1380,6 +1435,10 @@ uintptr_t Task::x86_debug_status() {
   FATAL_X86_ONLY();
   return 0;
 }
+
+void Task::will_start_remix_execution() {}
+
+void Task::did_stop_remix_execution() {}
 #endif
 
 #if defined(__aarch64__)
@@ -3070,6 +3129,7 @@ Task::CapturedState Task::capture_state() {
   state.wait_status = wait_status;
   state.ticks = ticks;
   state.top_of_stack = top_of_stack;
+  memcpy(state.remix_debug_regs, remix_debug_regs, sizeof(remix_debug_regs));
   return state;
 }
 
@@ -3119,6 +3179,7 @@ void Task::copy_state(const CapturedState& state) {
   if (state.rseq_state) {
     rseq_state = make_unique<RseqState>(*state.rseq_state);
   }
+  memcpy(remix_debug_regs, state.remix_debug_regs, sizeof(remix_debug_regs));
 }
 
 size_t Task::syscallbuf_data_size() {

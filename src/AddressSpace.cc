@@ -2837,6 +2837,9 @@ void AddressSpace::load_remix(ReplayTask* t, const MemoryRange& range,
                               intptr_t init_cookie,
                               RemixTestOptions test_options) {
   ASSERT(t, !remix_module_) << "Module already assigned";
+  for (Task* tt : task_set()) {
+    tt->will_start_remix_execution();
+  }
   remix_module_ = shared_ptr<RemixModule>(
       new RemixModule(t, range, path, host, init_cookie, test_options));
 }
@@ -2845,6 +2848,9 @@ void AddressSpace::unload_remix(ReplayTask* t) {
   ASSERT(t, remix_module_ != nullptr) << "Module not assigned";
   remix_module_->unload(t);
   remix_module_ = nullptr;
+  for (Task* tt : task_set()) {
+    tt->did_stop_remix_execution();
+  }
 }
 
 } // namespace rr

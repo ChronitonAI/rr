@@ -666,8 +666,27 @@ public:
   bool set_aarch64_debug_regs(int which, ARM64Arch::user_hwdebug_state *regs, size_t nregs);
   bool get_aarch64_debug_regs(int which, ARM64Arch::user_hwdebug_state *regs);
 
+  /**
+   * Read/write x86 debug register |regno|. While remix executes this task
+   * these (and x86_debug_status()/set_x86_debug_status()) access a copy of
+   * the debug registers and the task's real debug registers stay clear:
+   * translated code can't trigger hardware breakpoints and watchpoints at the
+   * right points, so their traps are replayed from the recorded registers and
+   * ticks instead.
+   */
   uintptr_t get_debug_reg(size_t regno);
   bool set_x86_debug_reg(size_t regno, uintptr_t value);
+
+  /**
+   * Called before remix starts executing this task: move the values of the
+   * real debug registers into our copy and clear the real ones.
+   */
+  void will_start_remix_execution();
+  /**
+   * Called after remix stopped executing this task: program the real debug
+   * registers with the values of our copy.
+   */
+  void did_stop_remix_execution();
 
   /** Update the thread area to |addr|. */
   void set_thread_area(remote_ptr<X86Arch::user_desc> tls);
@@ -1061,6 +1080,7 @@ public:
     // on aarch64, tls_register is used
     uintptr_t tls_register;
     std::vector<X86Arch::user_desc> thread_areas;
+    uintptr_t remix_debug_regs[8];
   };
 
   /**
@@ -1365,6 +1385,8 @@ protected:
   remote_code_ptr address_of_last_execution_resume;
   // Current hardware watchpoint state as programmed into debug registers
   HardwareWatchpoints current_hardware_watchpoints;
+  // The x86 debug registers DR0-DR7 while remix executes this task.
+  uintptr_t remix_debug_regs[8];
   ResumeRequest how_last_execution_resumed;
   // In certain circumstances, due to hardware bugs, we need to fudge the
   // cx register. If so, we record the original value here. See comments in

@@ -1513,6 +1513,13 @@ Completion ReplaySession::emulate_deterministic_signal(
     // it's slow and b) the async path can't handle IP being at an invalid
     // address so we can't set a breakpoint there. Those aren't an issue for
     // remix replay so we'll use the same approach as for async signals.
+    // This is also how we replay the SIGTRAPs of hardware breakpoints and
+    // watchpoints that a tracee's ptracer set: translated code can't trigger
+    // them, so the task's debug registers are not programmed while remix
+    // executes it (see Task::set_x86_debug_reg()). This finds such a trap at
+    // the first point with its recorded registers and ticks, so if the task
+    // was in that state earlier without trapping (only memory differed), we
+    // stop there, too early.
     StopReason stop_reason;
     if (EV_INSTRUCTION_TRAP == ev.type()) {
       // For the RDTSC/CPUID case the trace registers are for the state *after*
