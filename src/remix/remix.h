@@ -232,6 +232,10 @@ enum MemChangeType {
   MEM_WRITE,
   MEM_WRITE_BREAKPOINT,
   MEM_UNMAP,
+  // The memory was or may have been changed through another mapping of it
+  // (in this address space or another one), so the range itself was not
+  // written. Tools do not get the original data.
+  MEM_WRITE_THROUGH_ALIAS,
 };
 
 struct ModifiedRangeAndProt {
@@ -342,6 +346,26 @@ void remix_will_change_state(pid_t rec_tid, uint32_t rec_tid_serial,
                              TraceFrameTime event);
 
 void remix_notify_modified_ranges(ModifiedRangeAndProt* ranges, int num_ranges);
+
+struct RemixAliasedRange {
+  uint64_t start;
+  uint64_t end;
+};
+enum {
+  // Add the ranges to those of the previous call instead of replacing them.
+  REMIX_ALIASED_RANGES_APPEND = 0x01,
+};
+/**
+ * Sets the ranges of this address space whose memory is also mapped at
+ * another address, in this address space or another one, through which it
+ * might be written. Code there can change without any write to its own
+ * addresses, so translations of it check that it is unchanged every time
+ * they are entered.
+ * The ranges must be sorted and must not overlap or touch (including those
+ * of previous calls, with REMIX_ALIASED_RANGES_APPEND).
+ */
+void remix_set_aliased_ranges(RemixAliasedRange* ranges, int num_ranges,
+                              uint32_t flags);
 
 enum RemixQuirk {
   // Note trace XSAVE component data for leaf arg2 with size/offset/flags in arg3/4/5.

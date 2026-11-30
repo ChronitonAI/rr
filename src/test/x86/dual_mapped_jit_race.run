@@ -1,0 +1,4 @@
+source `dirname $0`/util.sh
+# Switch threads often, so the code changes between and during calls.
+RECORD_ARGS="-c5000"
+compare_test EXIT-SUCCESS

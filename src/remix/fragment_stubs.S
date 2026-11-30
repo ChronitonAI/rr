@@ -35,6 +35,8 @@
         .set Translation_next_by_pc, 16
         .set Translation_is_visited_pc, 24
 
+        .set SourceCheck_translation, 0
+
         .text
         .p2align 4
 
@@ -370,6 +372,30 @@ fun: \
         movq $-1,(remix_registers + user_regs_struct_orig_rax)(%rip)
         jmp *%r8
         END_FUNCTION(monitor_syscall_stub)
+
+
+        /* On entry, %r8 points to the SourceCheck of a fragment whose
+           application code has changed. No application instruction of the
+           fragment has run. The application's flags are in %ah and %al and
+           its %rax in %r10, as Generator::emit_source_check saved them.
+           Invalidate the fragment and enter it again, which returns from
+           run_fragment to translate the code again. */
+        BEGIN_FUNCTION(source_check_mismatch_stub)
+        add $0x7f,%al
+        sahf
+        mov %r10,%rax
+        mov %rsp,%r10
+        mov saved_rsp(%rip),%rsp
+        call prepare_enter_cpp
+        /* Pushing 8 bytes aligns the stack */
+        push %r8
+        mov %r8,%rdi
+        call source_check_failed
+        pop %r8
+        call prepare_exit_cpp
+        mov %r10,%rsp
+        jmp *SourceCheck_translation(%r8)
+        END_FUNCTION(source_check_mismatch_stub)
 
 
         /* On entry, %r8 is the pc of an invalid fragment that we've entered.

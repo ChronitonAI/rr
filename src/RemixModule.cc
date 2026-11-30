@@ -236,6 +236,7 @@ RemixModule::RemixModule(ReplayTask* t, const MemoryRange& mem,
     : host(move(host)),
       mem_base(mem.start()),
       mem_end(mem.end()),
+      aliased_ranges_generation(0),
       last_saved_before_write_data(0),
       last_saved_before_write_data_len(0),
       test_options_(test_options),
@@ -401,6 +402,11 @@ RemixModule::RemixModule(const RemixModule& other)
       remix_crash_handler(other.remix_crash_handler),
       remix_enable_stack_extension(other.remix_enable_stack_extension),
       modified_ranges(other.modified_ranges),
+      alias_writes(other.alias_writes),
+      aliased_ranges(other.aliased_ranges),
+      // The address spaces may have changed: check again.
+      aliased_ranges_generation(0),
+      recently_aliased_ranges(other.recently_aliased_ranges),
       saved_before_write_data(other.saved_before_write_data),
       last_saved_before_write_source(other.last_saved_before_write_source),
       last_saved_before_write_data(other.last_saved_before_write_data),
@@ -508,6 +514,8 @@ StopReason RemixModule::execute_helper(ReplayTask* t, uint32_t flags,
   } else {
     flush_other_process_modified_ranges(t);
   }
+  take_alias_writes(t);
+  update_aliased_ranges(t);
   if (host) {
     // Flush any pending unmap/map operations now so that the host can issue
     // its updates with those notifications already applied. A map operation
@@ -978,8 +986,117 @@ void RemixModule::send_modified_ranges_notifications(ReplayTask* t, remote_code_
   v.clear();
 }
 
+void RemixModule::take_alias_writes(ReplayTask* t) {
+  for (const auto& r : alias_writes) {
+    modified_ranges.push_back({ r.start().as_int(), r.end().as_int(), 0,
+                                t->trace_reader().time(), -1,
+                                MEM_WRITE_THROUGH_ALIAS });
+  }
+  alias_writes.clear();
+}
+
+// Sort |ranges| and merge overlapping and adjacent ones.
+static void merge_ranges(vector<MemoryRange>& ranges) {
+  sort(ranges.begin(), ranges.end());
+  vector<MemoryRange> result;
+  for (const auto& r : ranges) {
+    if (!result.empty() && r.start() <= result.back().end()) {
+      if (r.end() > result.back().end()) {
+        result.back() = MemoryRange(result.back().start(), r.end());
+      }
+    } else {
+      result.push_back(r);
+    }
+  }
+  ranges = move(result);
+}
+
+// Return the parts of |ranges| outside |sorted|, which must be sorted and
+// disjoint.
+static vector<MemoryRange> subtract_ranges(const vector<MemoryRange>& ranges,
+                                           const vector<MemoryRange>& sorted) {
+  vector<MemoryRange> result;
+  for (const auto& r : ranges) {
+    remote_ptr<void> start = r.start();
+    auto it = upper_bound(sorted.begin(), sorted.end(), start,
+                          [](remote_ptr<void> p, const MemoryRange& s) {
+                            return p < s.end();
+                          });
+    for (; it != sorted.end() && it->start() < r.end(); ++it) {
+      if (start < it->start()) {
+        result.push_back(MemoryRange(start, it->start()));
+      }
+      start = max(start, it->end());
+    }
+    if (start < r.end()) {
+      result.push_back(MemoryRange(start, r.end()));
+    }
+  }
+  return result;
+}
+
+void RemixModule::note_aliased_ranges(vector<MemoryRange> ranges,
+                                      uint64_t generation) {
+  recently_aliased_ranges.insert(recently_aliased_ranges.end(),
+                                 ranges.begin(), ranges.end());
+  merge_ranges(recently_aliased_ranges);
+  current_aliased_ranges = move(ranges);
+  aliased_ranges_generation = generation;
+}
+
+void RemixModule::update_aliased_ranges(ReplayTask* t) {
+  uint64_t generation = t->session().shared_mappings_generation();
+  if (generation != aliased_ranges_generation) {
+    // We're the first module to run since the session's shared mappings
+    // changed. The code we run may change memory through an alias that
+    // exists now and is gone before the modules of the other mappings run
+    // again: a fork child that changes code its parent runs and exits, say.
+    // So note the aliased ranges now for every module.
+    for (AddressSpace* vm : t->session().vms()) {
+      auto module = vm->remix_module();
+      if (module && module->aliased_ranges_generation != generation) {
+        module->note_aliased_ranges(vm->aliased_shared_ranges(), generation);
+      }
+    }
+  }
+
+  if (current_aliased_ranges != aliased_ranges) {
+    remote_code_ptr set_fn = find_code_symbol("remix_set_aliased_ranges");
+    ASSERT(t, !set_fn.is_null()) << "remix_set_aliased_ranges not found";
+    vector<RemixAliasedRange> all;
+    for (const auto& r : current_aliased_ranges) {
+      LOG(debug) << "Aliased range " << r;
+      all.push_back({ r.start().as_int(), r.end().as_int() });
+    }
+    // Pass them in chunks that fit on the module's stack.
+    static const size_t max_ranges_per_call = 4096;
+    size_t done = 0;
+    do {
+      size_t count = min(max_ranges_per_call, all.size() - done);
+      vector<RemixAliasedRange> chunk(all.begin() + done,
+                                      all.begin() + done + count);
+      intptr_t flags = done ? REMIX_ALIASED_RANGES_APPEND : 0;
+      call(t, set_fn, chunk, chunk.size(), flags);
+      done += count;
+    } while (done < all.size());
+    aliased_ranges = current_aliased_ranges;
+  }
+
+  // Code in ranges that were aliased since we last ran, and aren't any more,
+  // may have changed, and translations of it made before don't check it.
+  for (const auto& r : subtract_ranges(recently_aliased_ranges,
+                                       aliased_ranges)) {
+    LOG(debug) << "Recently aliased range " << r;
+    modified_ranges.push_back({ r.start().as_int(), r.end().as_int(), 0,
+                                t->trace_reader().time(), -1,
+                                MEM_WRITE_THROUGH_ALIAS });
+  }
+  recently_aliased_ranges.clear();
+}
+
 void RemixModule::flush_modified_ranges(ReplayTask* t) {
   flush_other_process_modified_ranges(t);
+  take_alias_writes(t);
 
   remote_code_ptr notify_fn = find_code_symbol("remix_notify_modified_ranges");
   if (notify_fn) {

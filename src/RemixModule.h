@@ -221,6 +221,15 @@ public:
     }
     notify_memory_change(t, range, 0, MEM_UNMAP, 0);
   }
+  /**
+   * Notify that rr wrote the memory of |range| through another mapping of it,
+   * in this address space or another. We deliver this at the next execute_
+   * or flush (for this module, which need not be the module of the address
+   * space written).
+   */
+  void notify_written_through_alias(const MemoryRange& range) {
+    alias_writes.push_back(range);
+  }
 
   void notify_will_exec(ReplayTask* t);
   void notify_will_exit(ReplayTask* t, bool early = false);
@@ -321,6 +330,10 @@ private:
                             const Registers& target_regs, Ticks target_ticks);
   void flush_other_process_modified_ranges(ReplayTask* t);
   void flush_modified_ranges(ReplayTask* t);
+  void take_alias_writes(ReplayTask* t);
+  void note_aliased_ranges(std::vector<MemoryRange> ranges,
+                           uint64_t generation);
+  void update_aliased_ranges(ReplayTask* t);
   void handle_structured_remix_error(ReplayTask* t) const;
 
   static void insert_data(std::vector<uint8_t>& stack_data, const void* p,
@@ -364,6 +377,17 @@ private:
   remote_ptr<remote_code_ptr> remix_crash_handler;
   remote_ptr<bool> remix_enable_stack_extension;
   std::vector<ModifiedRangeAndProt> modified_ranges;
+  // See notify_written_through_alias
+  std::vector<MemoryRange> alias_writes;
+  // The aliased ranges the module has.
+  std::vector<MemoryRange> aliased_ranges;
+  // The aliased ranges of our address space at the session's
+  // shared_mappings_generation() `aliased_ranges_generation`.
+  std::vector<MemoryRange> current_aliased_ranges;
+  uint64_t aliased_ranges_generation;
+  // The ranges of our address space that have been aliased since the module
+  // last ran (see update_aliased_ranges).
+  std::vector<MemoryRange> recently_aliased_ranges;
   std::vector<uint8_t> saved_before_write_data;
   remote_ptr<void> last_saved_before_write_source;
   uint64_t last_saved_before_write_data;

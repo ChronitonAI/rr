@@ -473,6 +473,10 @@ public:
     remix_assert(cond >= DR_PRED_O && cond <= DR_PRED_NLE);
     imm(0x70 + (cond - DR_PRED_O), addr);
   }
+  void jcc_long(dr_pred_type_t cond, void* addr) {
+    remix_assert(cond >= DR_PRED_O && cond <= DR_PRED_NLE);
+    imm(0x0f, 0x80 + (cond - DR_PRED_O), IPRelPC(addr));
+  }
   void jcxz(Reg64 reg, ForwardIPRel<int8_t>& addr) {
     remix_assert(reg.id() == DR_REG_RCX);
     imm(0xe3, addr);
@@ -755,6 +759,10 @@ public:
 
   void cmp(Reg64 left, Reg64 right) {
     imm(rex_rb(left, right), 0x39, modrm_reg_reg(left, right));
+  }
+  // GAS syntax: compares right with the value at left
+  void cmp(IPRel64 left, Reg64 right) {
+    imm(rex_r(right), 0x3b, modrm_iprel(right), left);
   }
   void cmp(Reg32 left, Reg32 right) {
     imm(cond_rex_rb(left, right), 0x39, modrm_reg_reg(left, right));
