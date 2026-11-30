@@ -387,6 +387,14 @@ void ReplaySession::unload_remix() {
   }
 }
 
+void ReplaySession::set_ptracer_x86_debug_reg(ReplayTask* t, size_t regno,
+                                              uintptr_t value) {
+  // Replay doesn't program the hardware breakpoints and watchpoints that
+  // |t|'s ptracer sets. Their traps are replayed like asynchronous signals
+  // (see treat_signal_event_as_deterministic()).
+  t->emulated_x86_debug_regs()[regno] = value;
+}
+
 ReplaySession::shr_ptr ReplaySession::clone(ExposeEmuFsFiles expose_emufs_files) {
   LOG(debug) << "Deepforking ReplaySession " << this << " ...";
 
@@ -1482,6 +1490,14 @@ static bool treat_signal_event_as_deterministic(const SignalEvent& ev) {
   if (ev.siginfo.si_signo == SIGSEGV && ev.siginfo.si_code == SEGV_PKUERR) {
     // We don't set up memory protection key state, so pkey-triggered signals
     // won't happen.
+    return false;
+  }
+  if (ev.siginfo.si_signo == SIGTRAP &&
+      (ev.siginfo.si_code == TRAP_HWBKPT || ev.siginfo.si_code == TRAP_TRACE)) {
+    // We don't program the hardware breakpoints and watchpoints that a
+    // tracee's ptracer sets, so their traps won't happen. Their si_code is
+    // TRAP_HWBKPT, or TRAP_TRACE when the trap coincides with a singlestep
+    // (other singlestep traps are recorded as nondeterministic).
     return false;
   }
   return ev.deterministic == DETERMINISTIC_SIG;
