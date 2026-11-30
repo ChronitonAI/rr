@@ -110,6 +110,9 @@ struct AutoSaveRestoreState {
 void invalidate_code(app_pc start, app_pc end);
 // Force full reset of all generated code.
 void full_reset();
+// Give the pages in [start, end) that we write-protected their application
+// protection back, invalidating their translations.
+void restore_app_protection(app_pc start, app_pc end);
 // Every time the given PC is visited, call ToolHooks::notify_visit_pc.
 // Since this forces a switch from generated code to remix (and back), there is
 // some overhead. If you don't need to get into a "safe to change engine state"

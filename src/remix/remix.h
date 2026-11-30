@@ -163,6 +163,15 @@ intptr_t remix_init(RemixAddressSpaceUid* uid, void* free_start, void* free_end,
 void remix_will_unload();
 
 /**
+ * Called before rr replays a syscall that needs the pages in [start, end)
+ * (page-aligned) to have the protection the application gave them, e.g.
+ * mremap, which fails unless its old range is a single kernel mapping.
+ * It must undo any protection changes made to those pages (e.g.
+ * un-write-protect pages that we write-protected for WX).
+ */
+void remix_restore_app_protection(void* start, void* end);
+
+/**
  * Called in a child after it has forked from the parent.
  */
 void remix_did_fork_child(RemixAddressSpaceUid* uid, TraceFrameTime event);

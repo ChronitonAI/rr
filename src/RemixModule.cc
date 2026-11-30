@@ -1093,6 +1093,16 @@ void RemixModule::notify_will_unmap(ReplayTask* t) {
   }
 }
 
+void RemixModule::restore_app_protection(ReplayTask* t,
+                                         const MemoryRange& range) {
+  // Make sure the module knows the current protection of |range|.
+  flush_modified_ranges(t);
+  remote_code_ptr restore_fn = find_code_symbol("remix_restore_app_protection");
+  if (restore_fn) {
+    call(t, restore_fn, range.start(), range.end());
+  }
+}
+
 void RemixModule::notify_remix_apply_quirk(ReplayTask* t, RemixQuirk quirk, uintptr_t arg2, uintptr_t arg3, uintptr_t arg4, uintptr_t arg5) {
   remote_code_ptr apply_quirk_fn = find_code_symbol("remix_apply_quirk");
   if (apply_quirk_fn) {

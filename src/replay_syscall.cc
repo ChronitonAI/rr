@@ -906,6 +906,17 @@ static void process_mremap(ReplayTask* t, const TraceFrame& trace_frame,
   bool found;
   t->trace_reader().read_mapped_region(&data, &found);
 
+  auto remix = t->vm()->remix_module();
+  if (remix) {
+    // Remix may have write-protected some of these pages, splitting the
+    // kernel's mapping. Growing or shrinking mremaps fail with EFAULT unless
+    // the old range is a single mapping, moves would take the write
+    // protection to the new address, and when old_size is 0 the new mapping
+    // gets the protection of the mapping containing old_addr.
+    remix->restore_app_protection(
+        t, MemoryRange(old_addr, old_size ? old_size : page_size()));
+  }
+
   {
     // We must emulate mremap because the kernel's choice for the remap
     // destination can vary (in particular, when we emulate exec it makes

@@ -84,6 +84,11 @@ void remix_will_unload() {
   Translation::remove_all_write_protection();
 }
 
+void remix_restore_app_protection(void* start, void* end) {
+  AutoSaveRestoreState save_state;
+  restore_app_protection(static_cast<app_pc>(start), static_cast<app_pc>(end));
+}
+
 void remix_will_exit(pid_t rec_tid, uint32_t rec_tid_serial,
                      TraceFrameTime event, uint32_t flags) {
   AutoSaveRestoreState save_state;
