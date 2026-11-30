@@ -45,9 +45,15 @@ struct RemixTestOptions {
   bool force_emulate_amd : 1;
   bool force_emulate_no_lzcnt_tzcnt : 1;
   bool force_emulate_xsave_region_layout_difference : 1;
+  // Emulate SSE4a instructions even if this CPU has SSE4a.
+  bool force_emulate_sse4a : 1;
+  // Treat the trace's CPUID records as reporting SSE4a, including in the
+  // results of CPUID instructions that weren't recorded.
+  bool force_trace_sse4a : 1;
 };
 
-const RemixTestOptions DEFAULT_TEST_OPTIONS = RemixTestOptions { false, false, false };
+const RemixTestOptions DEFAULT_TEST_OPTIONS =
+    RemixTestOptions { false, false, false, false, false };
 
 class RemixModule {
 public:
@@ -364,6 +370,7 @@ private:
   size_t last_saved_before_write_data_len;
   uint64_t module_flags;
   intptr_t init_cookie;
+  RemixTestOptions test_options_;
   StopReason last_stop_reason;
   bool need_to_call_did_fork_child;
   mutable bool in_call;

@@ -1838,6 +1838,7 @@ set(TESTS_WITH_PROGRAM
   sigprocmask_rr_sigs_nondefault
   simple
   x86/singlestep_pushf
+  x86/sse4a_emulation
   stack_growth
   step_into_lib
   step_thread

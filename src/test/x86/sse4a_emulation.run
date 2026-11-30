@@ -1,0 +1,25 @@
+source `dirname $0`/util.sh
+
+# Record without CPUID faulting, so that remix answers the test's CPUID
+# instructions from the trace's CPUID records.
+saved_global_options="$GLOBAL_OPTIONS"
+GLOBAL_OPTIONS="$GLOBAL_OPTIONS --disable-cpuid-faulting"
+# Use short timeslices, so that context switches interrupt the test's loops,
+# also at and right after SSE4a instructions.
+RECORD_ARGS="-c 20000"
+record $TESTNAME
+GLOBAL_OPTIONS="$saved_global_options"
+replay
+check EXIT-SUCCESS
+
+if [[ $TEST_REMIX != "" && $bitness != "_32" ]]; then
+    remix
+    check_remix EXIT-SUCCESS
+
+    # Pretend that the recording's CPU had SSE4a, so the replay runs the
+    # test's SSE4a code, and emulate SSE4a even if this CPU has it.
+    _RR_TRACE_DIR="$workdir" test-monitor $TIMEOUT remix.err \
+        rr $GLOBAL_OPTIONS remix --force-trace-sse4a --force-emulate-sse4a \
+        NullTool 1> remix.out 2> remix.err
+    check_remix EXIT-SUCCESS
+fi

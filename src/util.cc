@@ -1093,6 +1093,16 @@ bool is_cpu_bmi1_enabled(const std::vector<CPUIDRecord>& records) {
 #endif
 }
 
+bool is_cpu_sse4a_enabled(const std::vector<CPUIDRecord>& records) {
+#if defined(__i386__) || defined(__x86_64__)
+  const CPUIDRecord* rec = find_cpuid_record(records, CPUID_INTELFEATURES, 0);
+  return rec && (rec->out.ecx & SSE4A_FEATURE_FLAG) != 0;
+#else
+  FATAL_X86_ONLY();
+  return false;
+#endif
+}
+
 #ifdef SYS_arch_prctl
 #define RR_ARCH_PRCTL(a, b) syscall(SYS_arch_prctl, a, b)
 #else
