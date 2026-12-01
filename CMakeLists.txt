@@ -1507,6 +1507,7 @@ set(BASIC_TESTS
   setgroups
   setsid
   shared_exec
+  x86/shared_jit_syscall_writes
   shared_monitor
   shared_offset
   shared_write

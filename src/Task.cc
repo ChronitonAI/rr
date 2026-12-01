@@ -3518,6 +3518,47 @@ static ssize_t safe_pwrite64(Task* t, const void* buf, ssize_t buf_size,
   return nwritten;
 }
 
+/**
+ * Write to the memory of MAP_SHARED mappings backed by an emulated file (as
+ * the application's writable shared mappings are during replay) through that
+ * file. Writes until the first part of [addr, addr + buf_size) that isn't
+ * such memory, or that lies beyond the end of the file, and returns the
+ * number of bytes written.
+ */
+static ssize_t write_through_emu_files(Task* t, const void* buf,
+                                       ssize_t buf_size,
+                                       remote_ptr<void> addr) {
+  ssize_t nwritten = 0;
+  for (const auto& m : t->vm()->maps_containing_or_after(addr)) {
+    remote_ptr<void> start = addr + nwritten;
+    if (nwritten == buf_size || !m.map.contains(start) ||
+        !(m.map.flags() & MAP_SHARED) || !m.emu_file) {
+      break;
+    }
+    struct stat st;
+    if (fstat(m.emu_file->fd(), &st) < 0) {
+      break;
+    }
+    uint64_t offset = m.map.file_offset_bytes() + (start - m.map.start());
+    if (offset >= uint64_t(st.st_size)) {
+      break;
+    }
+    size_t size = min<uint64_t>({ uint64_t(buf_size - nwritten),
+                                  uint64_t(m.map.end() - start),
+                                  uint64_t(st.st_size) - offset });
+    ssize_t ret = pwrite_all_fallible(
+        m.emu_file->fd(), static_cast<const uint8_t*>(buf) + nwritten, size,
+        offset);
+    if (ret > 0) {
+      nwritten += ret;
+    }
+    if (ret != ssize_t(size)) {
+      break;
+    }
+  }
+  return nwritten;
+}
+
 ssize_t Task::write_bytes_helper(remote_ptr<void> addr, ssize_t buf_size,
                               const void* buf, bool* ok, uint32_t flags) {
   // See read_bytes_fallible.
@@ -3566,6 +3607,39 @@ ssize_t Task::write_bytes_helper_no_notifications(remote_ptr<void> addr, ssize_t
       nwritten = safe_pwrite64(this, buf, buf_size, addr.as_int());
     } else {
       return write_bytes_helper_no_notifications(addr, buf_size, buf, ok, flags);
+    }
+  }
+  if (nwritten < buf_size && errno == EIO) {
+    // The kernel refuses to write through a read-only MAP_SHARED mapping,
+    // even through /proc/<pid>/mem. safe_pwrite64 makes the mappings that we
+    // know are read-only writable for the write, but the kernel's protection
+    // can be stricter than ours: a remix module makes the writable pages it
+    // runs code from read-only to notice writes to the code (see
+    // "Self-modifying Code" in remix/README.md), and a fork child inherits
+    // that protection. The module's notification of our write drops the
+    // translations of the code, so write the shared memory that the kernel
+    // refuses through the emulated file backing it, and what follows it (e.g.
+    // a private mapping) through /proc/<pid>/mem, until the write is done or
+    // makes no progress.
+    ssize_t done = max<ssize_t>(nwritten, 0);
+    while (done < buf_size && errno == EIO) {
+      ssize_t ret = write_through_emu_files(
+          this, static_cast<const uint8_t*>(buf) + done, buf_size - done,
+          addr + done);
+      if (ret <= 0) {
+        break;
+      }
+      done += ret;
+      nwritten = done;
+      if (done < buf_size) {
+        errno = 0;
+        ret = safe_pwrite64(this, static_cast<const uint8_t*>(buf) + done,
+                            buf_size - done, addr + done);
+        if (ret > 0) {
+          done += ret;
+          nwritten = done;
+        }
+      }
     }
   }
   if (errno == EPERM) {
