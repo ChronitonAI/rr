@@ -1335,6 +1335,7 @@ set(BASIC_TESTS
   mprotect_stack
   mremap
   mremap_after_coalesce
+  x86/mremap_after_coalesce_jit
   mremap_dontunmap
   mremap_grow
   mremap_grow_shared
