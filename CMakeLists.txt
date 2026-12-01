@@ -1514,6 +1514,7 @@ set(BASIC_TESTS
   setsid
   shared_exec
   x86/shared_jit_other_process
+  x86/shared_jit_syscall_writes
   x86/shared_jit_transient_alias
   shared_monitor
   shared_offset
