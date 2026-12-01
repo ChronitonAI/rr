@@ -550,13 +550,6 @@ StopReason RemixModule::execute_helper(ReplayTask* t, uint32_t flags,
     }
   }
 
-  // Don't let the AC flag leak in where it might blow up a remix tool.
-  Registers r = t->regs();
-  if (r.x86_alignmentcheck_flag()) {
-    r.clear_x86_alignmentcheck_flag();
-    t->set_regs(r);
-  }
-
   last_stop_reason = (StopReason)call(
       t, execute_fn, flags, modified_ranges, modified_ranges.size(), t->rec_tid,
       t->tuid().serial(), t->trace_reader().time());
@@ -564,7 +557,7 @@ StopReason RemixModule::execute_helper(ReplayTask* t, uint32_t flags,
   saved_before_write_data.clear();
 
   t->read_bytes_helper(remix_registers, raw_reg.size(), raw_reg.data());
-  r = t->regs();
+  Registers r = t->regs();
   r.set_from_ptrace_for_arch(t->arch(), raw_reg.data(), raw_reg.size());
   // If we used ptrace singlestepping to help debug the remix code, the
   // TF flag might have been set in remix_registers.eflags.
@@ -738,10 +731,15 @@ intptr_t RemixModule::call_helper(ReplayTask* t, remote_code_ptr ip,
       // Remix code expects DF to be clear on entry, as the x86-64 ABI
       // requires; its memcpy and memset run backwards otherwise. The
       // application may have DF set, e.g. when it was interrupted inside
-      // "std; rep movsb". This doesn't change the application's state:
-      // remix_execute takes the application registers from remix_registers,
-      // and we restore saved_regs afterwards.
-      r.set_flags(r.flags() & ~X86_DF_FLAG);
+      // "std; rep movsb". Nor may it run with the application's AC: Linux
+      // sets CR0.AM, so with AC set every misaligned access remix makes
+      // (e.g. writing a jump into generated code) raises SIGBUS. Nor with
+      // TF, which would trap after its first instruction. (RF only
+      // suppresses debug-register breakpoints, which rr doesn't program
+      // while remix executes the task.) This doesn't change the
+      // application's state: remix_execute takes the application registers
+      // from remix_registers, and we restore saved_regs afterwards.
+      r.set_flags(r.flags() & ~(X86_DF_FLAG | X86_AC_FLAG | X86_TF_FLAG));
       break;
     }
     default:
