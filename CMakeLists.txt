@@ -1814,6 +1814,7 @@ set(TESTS_WITH_PROGRAM
   x86/rdtsc_interfering
   read_big_struct
   x86/remix_divergence_checks
+  x86/remix_statistics_exec
   remove_latest_trace
   restart_abnormal_exit
   reverse_continue_breakpoint
