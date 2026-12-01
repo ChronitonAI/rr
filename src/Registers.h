@@ -467,9 +467,6 @@ public:
   bool x86_singlestep_flag() const;
   void clear_x86_singlestep_flag();
 
-  bool x86_alignmentcheck_flag();
-  void clear_x86_alignmentcheck_flag();
-
   /**
    * Aarch64 has two flags that control single stepping. An EL1 one that
    * enables singlestep exceptions and an EL0 one in pstate (SPSR_SS). The EL1 bit

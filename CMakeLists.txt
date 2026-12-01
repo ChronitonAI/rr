@@ -1095,6 +1095,7 @@ set(BASIC_TESTS
   aio
   alarm
   alarm2
+  x86/alignment_check_flag
   alsa_ioctl
   x86/arch_prctl_x86
   x86/arch_prctl_xstate
