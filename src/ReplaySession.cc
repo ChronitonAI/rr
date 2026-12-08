@@ -1202,6 +1202,7 @@ Completion ReplaySession::emulate_async_signal(
   bool pending_SIGTRAP = false;
   bool did_set_internal_breakpoints = false;
   bool did_set_bpf_breakpoint = false;
+  bool did_set_debug_regs_breakpoint = false;
   RunCommand SIGTRAP_run_command = RUN_CONTINUE;
 
   /* Step 2: more slowly, find our way to the target ticks and
@@ -1251,6 +1252,12 @@ Completion ReplaySession::emulate_async_signal(
           if (in_syscallbuf_syscall_hook) {
             t->vm()->remove_breakpoint(in_syscallbuf_syscall_hook, BKPT_INTERNAL);
           }
+        }
+        if (did_set_debug_regs_breakpoint) {
+          // Keep DR6 for diagnose_debugger_trap().
+          uintptr_t dr6 = is_x86ish(t->arch()) ? t->x86_debug_status() : 0;
+          t->clear_debug_regs_breakpoint();
+          t->set_x86_debug_status(dr6);
         }
         return INCOMPLETE;
       }
@@ -1318,6 +1325,10 @@ Completion ReplaySession::emulate_async_signal(
       did_set_internal_breakpoints = false;
     }
     did_set_bpf_breakpoint = false;
+    if (did_set_debug_regs_breakpoint) {
+      t->clear_debug_regs_breakpoint();
+      did_set_debug_regs_breakpoint = false;
+    }
 
     if (at_target) {
       /* Case (2) above: done. */
@@ -1351,15 +1362,24 @@ Completion ReplaySession::emulate_async_signal(
       if (is_x86_string_instruction_at(t, ip)) {
         try_hardware_breakpoint = false;
       }
-      if (!try_hardware_breakpoint || !t->hpc->try_set_hardware_breakpoint(regs)) {
+      if (try_hardware_breakpoint) {
+        // Use a perf breakpoint, except on aarch64, and a ptrace one when
+        // that fails. On aarch64 the kernel steps over the instruction at
+        // a perf breakpoint with the task's breakpoints disabled, and they
+        // stay disabled when the task resumes without singlestepping.
+        if (t->arch() != aarch64 && t->hpc->try_set_hardware_breakpoint(regs)) {
+          did_set_bpf_breakpoint = true;
+        } else {
+          did_set_debug_regs_breakpoint = t->set_debug_regs_breakpoint(ip);
+        }
+      }
+      if (!did_set_bpf_breakpoint && !did_set_debug_regs_breakpoint) {
         t->vm()->add_breakpoint(ip, BKPT_INTERNAL);
 
         if (in_syscallbuf_syscall_hook) {
           t->vm()->add_breakpoint(in_syscallbuf_syscall_hook, BKPT_INTERNAL);
         }
         did_set_internal_breakpoints = true;
-      } else {
-        did_set_bpf_breakpoint = true;
       }
       continue_or_step(t, constraints, RESUME_UNLIMITED_TICKS);
       SIGTRAP_run_command = constraints.command;

@@ -1411,6 +1411,7 @@ set(BASIC_TESTS
   ptrace_exec_multithreaded
   ptrace_group_stop
   ptrace_hw_traps
+  ptrace_hw_traps_jit
   ptrace_interrupt_syscall
   ptrace_kill_grandtracee
   ptrace_restart_syscall
@@ -1903,6 +1904,7 @@ set(TESTS_WITH_PROGRAM
 #
 # Alphabetical, please.
 set(TESTS_WITHOUT_PROGRAM
+  async_signal_jit_hbreak
   async_signal_syscalls_100
   async_signal_syscalls_1000
   bad_breakpoint
@@ -1968,6 +1970,7 @@ set(TESTS_WITHOUT_PROGRAM
   personality_chaos
   post_exec_fpu_regs
   proc_maps
+  ptrace_hw_traps_jit_stepi
   read_bad_mem
   record_replay
   remove_watchpoint
