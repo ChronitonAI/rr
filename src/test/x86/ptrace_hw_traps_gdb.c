@@ -41,6 +41,10 @@ static void __attribute__((noinline)) traps_done(void) {
   __asm__ __volatile__("" ::: "memory");
 }
 
+static void __attribute__((noinline)) addresses_poked(void) {
+  __asm__ __volatile__("" ::: "memory");
+}
+
 static pid_t child;
 
 static void poke_dr(int i, uintptr_t value) {
@@ -93,6 +97,7 @@ int main(void) {
 
   poke_dr(0, (uintptr_t)exec_target);
   poke_dr(1, (uintptr_t)&ptracer_watched);
+  addresses_poked();
   poke_dr(7, DR7_ENABLE(0) | DR7_TYPE(0, TYPE_EXEC) | DR7_LEN(0, LEN_1) |
                  DR7_ENABLE(1) | DR7_TYPE(1, TYPE_WRITE) | DR7_LEN(1, LEN_4));
   test_assert(1 == write(pipe_fds[1], "x", 1));

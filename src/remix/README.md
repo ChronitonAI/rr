@@ -48,7 +48,7 @@ For the other cases, we ensure there are no fragments containing the given PC ex
 
 ## Hardware breakpoints and watchpoints
 
-A tracee that is a ptracer can set its tracee's debug registers. Replay doesn't program them into the thread's real debug registers; the hardware couldn't trigger those breakpoints and watchpoints at the right points in translated code. Replay finds the resulting SIGTRAPs like asynchronous signals, with `STOP_AT_TARGET` under remix: it stops at the first point with the recorded registers and RCB count, which is before the instruction for an execute breakpoint and after the access (possibly between two iterations of a repeating string instruction) for a watchpoint. If the task passed through the same registers and RCB count earlier without trapping (only memory differed), replay stops there, too early.
+A tracee that is a ptracer can set its tracee's debug registers. While remix executes a thread, replay doesn't program them into the thread's real debug registers; the hardware couldn't trigger those breakpoints and watchpoints at the right points in translated code. Replay finds the resulting SIGTRAPs like asynchronous signals, with `STOP_AT_TARGET` under remix: it stops at the first point with the recorded registers and RCB count, which is before the instruction for an execute breakpoint and after the access (possibly between two iterations of a repeating string instruction) for a watchpoint. If the task passed through the same registers and RCB count earlier without trapping (only memory differed), replay stops there, too early.
 
 ## Preconditions
 

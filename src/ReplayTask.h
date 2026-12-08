@@ -122,8 +122,8 @@ public:
   static bool next_event_is_execve_exit(ReplayTask* rt);
 
   /**
-   * DR0-DR7 as this task's ptracer set them. Replay doesn't program them into
-   * the real debug registers.
+   * DR0-DR7 as this task's ptracer set them. Replay programs them into the
+   * real debug registers only in ReplaySession::advance_to_ptracer_hw_trap().
    */
   std::array<uintptr_t, NUM_X86_DEBUG_REGS>& emulated_x86_debug_regs() {
     return emulated_x86_debug_regs_;

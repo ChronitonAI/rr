@@ -1969,6 +1969,7 @@ set(TESTS_WITHOUT_PROGRAM
   personality_chaos
   post_exec_fpu_regs
   proc_maps
+  x86/ptrace_hw_traps_checkpoint
   read_bad_mem
   record_replay
   remove_watchpoint

@@ -3,6 +3,7 @@
 #ifndef RR_REPLAY_SESSION_H_
 #define RR_REPLAY_SESSION_H_
 
+#include <array>
 #include <memory>
 #include <ostream>
 #include <set>
@@ -439,6 +440,8 @@ private:
   ReplaySession(const std::string& dir, const Flags& flags);
   ReplaySession(const ReplaySession& other);
 
+  virtual void on_create(Task* t) override;
+
   void check_virtual_address_size() const;
 
   /**
@@ -471,6 +474,9 @@ private:
                                   const StepConstraints& constraints,
                                   Ticks ticks,
                                   remote_code_ptr in_syscallbuf_syscall_hook);
+  bool advance_to_ptracer_hw_trap(ReplayTask* t,
+                                  const StepConstraints& constraints,
+                                  Ticks ticks, Completion* completion);
   void prepare_syscallbuf_records(ReplayTask* t, Ticks ticks);
   Completion flush_syscallbuf(ReplayTask* t,
                               const StepConstraints& constraints);
@@ -515,6 +521,11 @@ private:
 
   std::shared_ptr<MemoryRanges> always_free_address_space_fast;
   std::shared_ptr<MemoryRanges> always_free_address_space_accurate;
+
+  // The emulated x86 debug registers of the tasks this session was cloned
+  // from, until on_create() copies them into the clones of those tasks.
+  std::map<TaskUid, std::array<uintptr_t, NUM_X86_DEBUG_REGS>>
+      cloned_x86_debug_regs;
 };
 
 void emergency_check_intel_pt(ReplayTask* t, std::ostream& stream);

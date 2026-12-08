@@ -36,10 +36,11 @@
 
 #define REP_BUF_SIZE 16384
 #define REP_WATCH_OFFSET 1000
+#define LOOP_BUF_SIZE 1000
 
-static const char phases[] = "abcdefghi";
+static const char phases[] = "abcdefghij";
 /* The number of SIGTRAPs the parent expects in each phase */
-static const int expected_traps[] = { 3, 3, 1, 2, 2, 2, 1, 2, 1 };
+static const int expected_traps[] = { 3, 3, 1, 2, 2, 3, 1, 2, 1, 1 };
 
 static volatile unsigned char watch_b;
 static volatile uint32_t watch_c = 1234;
@@ -48,6 +49,7 @@ static volatile unsigned char watch_e;
 static volatile unsigned char watch_f;
 static volatile unsigned char watch_h;
 static char rep_buf[REP_BUF_SIZE];
+static volatile unsigned char loop_buf[LOOP_BUF_SIZE];
 
 extern char e_second[];
 extern char e_after[];
@@ -100,9 +102,11 @@ static int __attribute__((noinline)) run_phase(char phase, int acc) {
       break;
     case 'f':
       /* A write watchpoint, then an execute breakpoint at the pc where the
-         tracee stopped for it */
-      watch_f = 3;
-      acc += watch_f;
+         tracee stopped for it, which the second iteration reaches again */
+      for (i = 0; i < 2; ++i) {
+        watch_f = 3;
+        acc += watch_f;
+      }
       break;
     case 'g': {
       /* A write watchpoint in the middle of a rep stosb */
@@ -136,6 +140,13 @@ static int __attribute__((noinline)) run_phase(char phase, int acc) {
       /* An int3 */
       __asm__ __volatile__("int3\n\t");
       acc += 1;
+      break;
+    case 'j':
+      /* A write watchpoint on the last byte a loop stores to */
+      for (i = 0; i < LOOP_BUF_SIZE; ++i) {
+        loop_buf[i] = (unsigned char)i;
+      }
+      acc += loop_buf[LOOP_BUF_SIZE - 1];
       break;
   }
   return acc;
@@ -202,6 +213,10 @@ static void arm(char phase) {
       break;
     case 'i':
       break;
+    case 'j':
+      poke_dr(0, (uintptr_t)&loop_buf[LOOP_BUF_SIZE - 1]);
+      poke_dr(7, DR7_ENABLE(0) | DR7_TYPE(0, TYPE_WRITE) | DR7_LEN(0, LEN_1));
+      break;
   }
 }
 
@@ -215,6 +230,7 @@ static void check_trap(char phase, int trap, struct user_regs_struct* regs,
       break;
     case 'b':
     case 'c':
+    case 'j':
       test_assert(code == TRAP_HWBKPT && dr6 == 0x1);
       break;
     case 'd':
@@ -322,14 +338,16 @@ int main(void) {
     if (*phase == 'f') {
       if (traps == 0) {
         /* Arm an execute breakpoint where the tracee stopped. It traps
-           again before running anything. */
+           again before running anything, and in the second iteration. */
         f_ip = regs.IP;
         poke_dr(7, 0);
         poke_dr(0, f_ip);
         poke_dr(7, DR7_ENABLE(0) | DR7_TYPE(0, TYPE_EXEC) | DR7_LEN(0, LEN_1));
       } else {
         test_assert((uintptr_t)regs.IP == f_ip);
-        poke_dr(7, 0);
+        if (traps == 2) {
+          poke_dr(7, 0);
+        }
       }
     }
     if (*phase == 'h' && traps == 0) {
