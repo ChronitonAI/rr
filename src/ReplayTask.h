@@ -3,6 +3,7 @@
 #ifndef RR_REPLAY_TASK_H_
 #define RR_REPLAY_TASK_H_
 
+#include <array>
 #include <vector>
 
 #include "AutoRemoteSyscalls.h"
@@ -120,6 +121,14 @@ public:
                                               bool account_for_execve);
   static bool next_event_is_execve_exit(ReplayTask* rt);
 
+  /**
+   * DR0-DR7 as this task's ptracer set them. Replay programs them into the
+   * real debug registers only in ReplaySession::advance_to_ptracer_hw_trap().
+   */
+  std::array<uintptr_t, NUM_X86_DEBUG_REGS>& emulated_x86_debug_regs() {
+    return emulated_x86_debug_regs_;
+  }
+
 private:
   template <typename Arch> void init_buffers_arch();
 
@@ -135,6 +144,8 @@ private:
   // Records the raw-data writes (other than mappings) performed by the
   // last execve syscall for this task.
   std::vector<TraceReader::RawData> post_exec_writes_;
+
+  std::array<uintptr_t, NUM_X86_DEBUG_REGS> emulated_x86_debug_regs_ = {};
 };
 
 } // namespace rr

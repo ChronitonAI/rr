@@ -399,14 +399,27 @@ ReplaySession::shr_ptr ReplaySession::clone(ExposeEmuFsFiles expose_emufs_files)
   if (expose_emufs_files == ExposeEmuFsFiles::Exposed) {
     session->emufs().set_expose_files();
   }
+  for (auto& p : tasks()) {
+    session->cloned_x86_debug_regs[p.second->tuid()] =
+        static_cast<ReplayTask*>(p.second)->emulated_x86_debug_regs();
+  }
   copy_state_to(*session, emufs(), session->emufs());
 
   return session;
 }
 
-void ReplaySession::set_ptracer_x86_debug_reg(ReplayTask*, size_t, uintptr_t) {
-  // Replay finds the traps of a ptracer's breakpoints and watchpoints like
-  // asynchronous signals (see treat_signal_event_as_deterministic()).
+void ReplaySession::on_create(Task* t) {
+  Session::on_create(t);
+  auto it = cloned_x86_debug_regs.find(t->tuid());
+  if (it != cloned_x86_debug_regs.end()) {
+    static_cast<ReplayTask*>(t)->emulated_x86_debug_regs() = it->second;
+    cloned_x86_debug_regs.erase(it);
+  }
+}
+
+void ReplaySession::set_ptracer_x86_debug_reg(ReplayTask* t, size_t regno,
+                                              uintptr_t value) {
+  t->emulated_x86_debug_regs()[regno] = value;
 }
 
 /**
@@ -1417,6 +1430,120 @@ Completion ReplaySession::emulate_async_signal(
   }
 }
 
+/**
+ * Program the breakpoints and watchpoints that |t|'s ptracer enabled into
+ * |t|'s debug registers, the first one into DR0 and so on. Returns the mask
+ * of the DR6 bits of the debug registers used. Returns 0 when the ptracer
+ * enabled none or all four, or the kernel rejected a value.
+ */
+static uintptr_t program_ptracer_x86_debug_regs(ReplayTask* t) {
+  const auto& dr = t->emulated_x86_debug_regs();
+  uintptr_t addrs[NUM_X86_WATCHPOINTS];
+  uintptr_t exec_dr7 = 0;
+  uintptr_t dr7 = 0;
+  size_t n = 0;
+  for (size_t i = 0; i < NUM_X86_WATCHPOINTS; ++i) {
+    uintptr_t enable = (dr[7] >> (2 * i)) & 3;
+    if (!enable) {
+      continue;
+    }
+    // The kernel keeps a breakpoint registered for each debug register
+    // that was enabled through ptrace, until execve. Using only DR0-DR2,
+    // whichever registers the ptracer used, leaves one for
+    // PerfCounters::try_set_hardware_breakpoint().
+    if (n == NUM_X86_WATCHPOINTS - 1) {
+      return 0;
+    }
+    addrs[n] = dr[i];
+    exec_dr7 |= (uintptr_t)1 << (2 * n);
+    dr7 |= enable << (2 * n);
+    dr7 |= ((dr[7] >> (16 + 4 * i)) & 0xf) << (16 + 4 * n);
+    ++n;
+  }
+  if (!n) {
+    return 0;
+  }
+  // Enable each one as a 1-byte execute breakpoint before setting its
+  // address, as Task::set_debug_regs() does.
+  bool ok = t->set_x86_debug_reg(7, exec_dr7);
+  for (size_t i = 0; i < n && ok; ++i) {
+    ok = t->set_x86_debug_reg(i, addrs[i]);
+  }
+  if (!ok || !t->set_x86_debug_reg(7, dr7)) {
+    t->set_x86_debug_reg(7, 0);
+    return 0;
+  }
+  return ((uintptr_t)1 << n) - 1;
+}
+
+/**
+ * If the current event is a SIGTRAP of a hardware breakpoint or watchpoint
+ * that |t|'s ptracer set, try to advance |t| to it with the ptracer's
+ * breakpoints and watchpoints in |t|'s debug registers. Returns true when
+ * |t| reached the trap (*completion = COMPLETE) or stopped at a debugger
+ * breakpoint (INCOMPLETE), and false when emulate_async_signal() has to
+ * find the target from where |t| is now.
+ */
+bool ReplaySession::advance_to_ptracer_hw_trap(
+    ReplayTask* t, const StepConstraints& constraints, Ticks ticks,
+    Completion* completion) {
+  const Event& ev = trace_frame.event();
+  if (ev.type() != EV_SIGNAL || ev.Signal().siginfo.si_signo != SIGTRAP ||
+      ev.Signal().siginfo.si_code != TRAP_HWBKPT ||
+      ev.Signal().deterministic != DETERMINISTIC_SIG || !is_x86ish(t->arch()) ||
+      t->remix_execution_enabled() || constraints.command != RUN_CONTINUE) {
+    return false;
+  }
+  const Registers& regs = trace_frame.regs();
+  const ExtraRegisters& extra_regs = trace_frame.extra_regs();
+  Registers mismatched_regs;
+  const Registers* mismatched_regs_ptr = nullptr;
+  Ticks ticks_left = ticks - t->tick_count();
+  if (ticks_left < 0 ||
+      is_same_execution_point(t, regs, extra_regs, ticks_left, &mismatched_regs,
+                              &mismatched_regs_ptr, false)) {
+    return false;
+  }
+  // Two cases go to emulate_async_signal(): a breakpoint at the target's
+  // ip, which it reports before the signal, and a repeated string
+  // instruction, where a watchpoint can trap some iterations after the
+  // access, possibly later than it did during recording.
+  if (t->vm()->get_breakpoint_type_at_addr(regs.ip()) != BKPT_NONE ||
+      is_x86_string_instruction_at(t, regs.ip())) {
+    return false;
+  }
+  // rr's own watchpoints need the debug registers. Without any,
+  // set_debug_regs() makes resume_execution() leave the registers alone.
+  Task::HardwareWatchpoints watchpoints = t->vm()->get_hw_watchpoints();
+  if (!watchpoints.empty() || !t->set_debug_regs(watchpoints)) {
+    return false;
+  }
+  uintptr_t slots = program_ptracer_x86_debug_regs(t);
+  if (!slots) {
+    return false;
+  }
+  continue_or_step(t, constraints,
+                   (TicksRequest)min<Ticks>(MAX_TICKS_REQUEST,
+                                            ticks_left + t->hpc->skid_size()));
+  bool trapped = t->stop_sig() == SIGTRAP && (t->x86_debug_status() & slots);
+  t->set_x86_debug_reg(7, 0);
+  t->set_x86_debug_status(0);
+  guard_unexpected_signal(t);
+  if (!trapped && t->stop_sig() == SIGTRAP) {
+    // A debugger breakpoint
+    *completion = INCOMPLETE;
+    return true;
+  }
+  if (trapped &&
+      is_same_execution_point(t, regs, extra_regs, ticks - t->tick_count(),
+                              &mismatched_regs, &mismatched_regs_ptr, false)) {
+    LOG(debug) << "  reached ptracer hardware trap";
+    *completion = COMPLETE;
+    return true;
+  }
+  return false;
+}
+
 static bool is_fatal_default_action(int sig) {
   signal_action action = default_action(sig);
   return action == DUMP_CORE || action == TERMINATE;
@@ -1493,8 +1620,8 @@ static bool treat_signal_event_as_deterministic(const SignalEvent& ev) {
       (ev.siginfo.si_code == TRAP_HWBKPT || ev.siginfo.si_code == TRAP_TRACE)) {
     // A ptracer's hardware breakpoint or watchpoint trap: TRAP_HWBKPT, or
     // TRAP_TRACE when it coincides with a singlestep (other singlestep traps
-    // are recorded as nondeterministic). We don't program the ptracer's
-    // debug registers, so these traps won't happen.
+    // are recorded as nondeterministic). Replay programs the ptracer's debug
+    // registers only in advance_to_ptracer_hw_trap().
     return false;
   }
   return ev.deterministic == DETERMINISTIC_SIG;
@@ -2089,7 +2216,13 @@ Completion ReplaySession::try_one_trace_step(
       return emulate_deterministic_signal(t, current_step.target.signo,
                                           constraints);
     case TSTEP_PROGRAM_ASYNC_SIGNAL_INTERRUPT: {
-      Completion completion = emulate_async_signal(t, constraints, current_step.target.ticks, current_step.target.in_syscallbuf_syscall_hook);
+      Completion completion;
+      if (!advance_to_ptracer_hw_trap(t, constraints, current_step.target.ticks,
+                                      &completion)) {
+        completion = emulate_async_signal(
+            t, constraints, current_step.target.ticks,
+            current_step.target.in_syscallbuf_syscall_hook);
+      }
       if (completion == COMPLETE) {
         remote_code_ptr rseq_new_ip = t->ip();
         bool invalid_rseq_cs;

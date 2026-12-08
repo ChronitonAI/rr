@@ -5,7 +5,8 @@
 
 /* A ptracer arms hardware breakpoints and watchpoints in its tracee's debug
    registers. rr records their SIGTRAPs as deterministic signals, which replay
-   must find again at the same points. The tracee runs one phase of code per
+   must find again at the same points. The ptracer gets the kernel's result of
+   each debug register write. The tracee runs one phase of code per
    breakpoint configuration and raises SIGUSR1 at the end of each phase. */
 
 #if defined(__i386__)
@@ -19,10 +20,11 @@
 
 #define REP_BUF_SIZE 16384
 #define REP_WATCH_OFFSET 1000
+#define LOOP_BUF_SIZE 1000
 
-static const char phases[] = "abcdefghi";
+static const char phases[] = "abcdefghijk";
 /* The number of SIGTRAPs the parent expects in each phase */
-static const int expected_traps[] = { 3, 3, 1, 2, 2, 2, 1, 2, 1 };
+static const int expected_traps[] = { 3, 3, 1, 2, 2, 3, 1, 2, 1, 1, 2 };
 
 static volatile unsigned char watch_b;
 static volatile uint32_t watch_c = 1234;
@@ -31,6 +33,8 @@ static volatile unsigned char watch_e;
 static volatile unsigned char watch_f;
 static volatile unsigned char watch_h;
 static char rep_buf[REP_BUF_SIZE];
+static volatile unsigned char loop_buf[LOOP_BUF_SIZE];
+static volatile unsigned char watch_k[4] __attribute__((aligned(4)));
 
 extern char e_second[];
 extern char e_after[];
@@ -83,9 +87,11 @@ static int __attribute__((noinline)) run_phase(char phase, int acc) {
       break;
     case 'f':
       /* A write watchpoint, then an execute breakpoint at the pc where the
-         tracee stopped for it */
-      watch_f = 3;
-      acc += watch_f;
+         tracee stopped for it, which the second iteration reaches again */
+      for (i = 0; i < 2; ++i) {
+        watch_f = 3;
+        acc += watch_f;
+      }
       break;
     case 'g': {
       /* A write watchpoint in the middle of a rep stosb */
@@ -119,6 +125,22 @@ static int __attribute__((noinline)) run_phase(char phase, int acc) {
       /* An int3 */
       __asm__ __volatile__("int3\n\t");
       acc += 1;
+      break;
+    case 'j':
+      /* A write watchpoint on the last byte a loop stores to */
+      for (i = 0; i < LOOP_BUF_SIZE; ++i) {
+        loop_buf[i] = (unsigned char)i;
+      }
+      acc += loop_buf[LOOP_BUF_SIZE - 1];
+      break;
+    case 'k':
+      /* A write watchpoint, then a debug register write that the kernel can
+         reject (see main()). The second trap comes at the second or the
+         third store. */
+      watch_k[0] = 1;
+      watch_k[0] = 2;
+      watch_k[1] = 3;
+      acc += watch_k[0] + watch_k[1];
       break;
   }
   return acc;
@@ -173,6 +195,17 @@ static void arm(char phase) {
       break;
     case 'i':
       break;
+    case 'j':
+      ptrace_poke_x86_debug_reg(child, 0,
+                                (uintptr_t)&loop_buf[LOOP_BUF_SIZE - 1]);
+      ptrace_poke_x86_debug_reg(child, 7,
+                                DR7_SLOT(0, DR7_TYPE_WRITE, DR7_LEN_1));
+      break;
+    case 'k':
+      ptrace_poke_x86_debug_reg(child, 0, (uintptr_t)watch_k);
+      ptrace_poke_x86_debug_reg(child, 7,
+                                DR7_SLOT(0, DR7_TYPE_WRITE, DR7_LEN_4));
+      break;
   }
 }
 
@@ -186,6 +219,8 @@ static void check_trap(char phase, int trap, struct user_regs_struct* regs,
       break;
     case 'b':
     case 'c':
+    case 'j':
+    case 'k':
       test_assert(code == TRAP_HWBKPT && dr6 == 0x1);
       break;
     case 'd':
@@ -233,6 +268,7 @@ int main(void) {
   const char* phase = phases;
   int traps = 0;
   uintptr_t f_ip = 0;
+  int k_moved = 0;
 
   test_assert(0 == pipe(pipe_fds));
 
@@ -295,7 +331,7 @@ int main(void) {
     if (*phase == 'f') {
       if (traps == 0) {
         /* Arm an execute breakpoint where the tracee stopped. It traps
-           again before running anything. */
+           again before running anything, and in the second iteration. */
         f_ip = regs.IP;
         ptrace_poke_x86_debug_reg(child, 7, 0);
         ptrace_poke_x86_debug_reg(child, 0, f_ip);
@@ -303,7 +339,9 @@ int main(void) {
                                   DR7_SLOT(0, DR7_TYPE_EXEC, DR7_LEN_1));
       } else {
         test_assert((uintptr_t)regs.IP == f_ip);
-        ptrace_poke_x86_debug_reg(child, 7, 0);
+        if (traps == 2) {
+          ptrace_poke_x86_debug_reg(child, 7, 0);
+        }
       }
     }
     if (*phase == 'h' && traps == 0) {
@@ -314,6 +352,31 @@ int main(void) {
       ptrace_poke_x86_debug_reg(child, 7,
                                 DR7_SLOT(0, DR7_TYPE_WRITE, DR7_LEN_1));
       resume = PTRACE_SINGLESTEP;
+    }
+    if (*phase == 'k') {
+      if (traps == 0) {
+        /* Disable DR0 but leave its 4-byte length, and move it to an address
+           that isn't 4-byte aligned. The kernel can reject that address
+           (https://bugzilla.kernel.org/show_bug.cgi?id=200965); then DR0
+           keeps its address. Then enable DR0 with 1 byte. */
+        ptrace_poke_x86_debug_reg(
+            child, 7, DR7_TYPE(0, DR7_TYPE_WRITE) | DR7_LEN(0, DR7_LEN_4));
+        errno = 0;
+        k_moved =
+            0 == ptrace(PTRACE_POKEUSER, child, (void*)x86_debug_reg_offset(0),
+                        (void*)&watch_k[1]);
+        test_assert(k_moved || errno == EINVAL);
+        ptrace_poke_x86_debug_reg(child, 7,
+                                  DR7_SLOT(0, DR7_TYPE_WRITE, DR7_LEN_1));
+      } else {
+        /* The store to the byte DR0 watches trapped */
+        long word;
+        errno = 0;
+        word = ptrace(PTRACE_PEEKDATA, child, (void*)watch_k, NULL);
+        test_assert(errno == 0);
+        test_assert(((unsigned char*)&word)[0] == 2);
+        test_assert(((unsigned char*)&word)[1] == (k_moved ? 3 : 0));
+      }
     }
     ++traps;
     test_assert(0 == ptrace(resume, child, NULL, NULL));

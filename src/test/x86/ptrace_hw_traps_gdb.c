@@ -29,6 +29,10 @@ static void __attribute__((noinline)) traps_done(void) {
   __asm__ __volatile__("" ::: "memory");
 }
 
+static void __attribute__((noinline)) addresses_poked(void) {
+  __asm__ __volatile__("" ::: "memory");
+}
+
 static pid_t child;
 
 int main(void) {
@@ -62,6 +66,7 @@ int main(void) {
 
   ptrace_poke_x86_debug_reg(child, 0, (uintptr_t)exec_target);
   ptrace_poke_x86_debug_reg(child, 1, (uintptr_t)&ptracer_watched);
+  addresses_poked();
   ptrace_poke_x86_debug_reg(child, 7,
                             DR7_SLOT(0, DR7_TYPE_EXEC, DR7_LEN_1) |
                                 DR7_SLOT(1, DR7_TYPE_WRITE, DR7_LEN_4));

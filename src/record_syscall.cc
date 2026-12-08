@@ -2837,6 +2837,17 @@ static void prepare_ptrace_legacy(RecordTask* t,
           syscall_state.emulate_result(-EIO);
           break;
         }
+        if (addr >= offsetof(typename Arch::user, u_debugreg[0]) &&
+            addr < offsetof(typename Arch::user, u_debugreg[8])) {
+          // The kernel can reject a debug register value. Write it now, so
+          // the ptracer gets the kernel's result.
+          size_t regno = (addr - offsetof(typename Arch::user, u_debugreg[0])) /
+                         sizeof(typename Arch::unsigned_word);
+          if (!tracee->set_x86_debug_reg(regno, t->regs().arg4())) {
+            syscall_state.emulate_result(-errno);
+            break;
+          }
+        }
         syscall_state.emulate_result(0);
       }
       break;

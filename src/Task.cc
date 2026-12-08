@@ -64,9 +64,6 @@ using namespace std;
 
 namespace rr {
 
-static const unsigned int NUM_X86_DEBUG_REGS = 8;
-static const unsigned int NUM_X86_WATCHPOINTS = 4;
-
 Task::Task(Session& session, pid_t _tid, pid_t _rec_tid, uint32_t serial,
            SupportedArch a)
     : scratch_ptr(),
@@ -606,11 +603,11 @@ static void ptrace_syscall_exit_legacy_arch(Task* t, Task* tracee, const Registe
         size_t regno =
             (addr - offsetof(typename Arch::user, u_debugreg[0])) /
             sizeof(data);
+        // Recording writes the value when the syscall enters (see
+        // prepare_ptrace_legacy()).
         if (ReplaySession* replay = t->session().as_replay()) {
           replay->set_ptracer_x86_debug_reg(static_cast<ReplayTask*>(tracee),
                                             regno, data);
-        } else {
-          tracee->set_x86_debug_reg(regno, data);
         }
       }
       break;
