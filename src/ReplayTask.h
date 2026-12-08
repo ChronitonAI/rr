@@ -123,7 +123,9 @@ public:
 
   /**
    * The debug registers this task's ptracer set: DR0-DR7 on x86, and the
-   * NT_ARM_HW_BREAK and NT_ARM_HW_WATCH slots on aarch64.
+   * NT_ARM_HW_BREAK and NT_ARM_HW_WATCH slots on aarch64. Replay programs
+   * them into the real debug registers only in
+   * ReplaySession::advance_to_ptracer_hw_trap().
    */
   struct PtracerDebugRegs {
     std::array<uintptr_t, NUM_X86_DEBUG_REGS> x86 = {};

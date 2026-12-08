@@ -1971,6 +1971,7 @@ set(TESTS_WITHOUT_PROGRAM
   personality_chaos
   post_exec_fpu_regs
   proc_maps
+  ptrace_hw_traps_checkpoint
   ptrace_hw_traps_jit_stepi
   read_bad_mem
   record_replay
