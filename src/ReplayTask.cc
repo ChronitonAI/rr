@@ -87,6 +87,8 @@ void ReplayTask::init_buffers() {
 
 void ReplayTask::post_exec_syscall(const string& replay_exe, const string& original_replay_exe) {
   Task::post_exec(replay_exe);
+  // execve clears the debug registers a ptracer set.
+  ptracer_debug_regs_ = PtracerDebugRegs();
 
   // Perform post-exec-syscall tasks now (e.g. opening mem_fd) before we
   // switch registers. This lets us perform AutoRemoteSyscalls using the

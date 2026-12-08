@@ -210,6 +210,14 @@ public:
    */
   DiversionSession::shr_ptr clone_diversion();
 
+  /**
+   * Store the debug register values |t|'s ptracer sets (x86 register
+   * |regno| = |value|, or the aarch64 slots of |regset| = |data|) in |t|.
+   */
+  void set_ptracer_x86_debug_reg(ReplayTask* t, size_t regno, uintptr_t value);
+  void set_ptracer_aarch64_debug_regs(ReplayTask* t, int regset,
+                                      const std::vector<uint8_t>& data);
+
   EmuFs& emufs() const { return *emu_fs; }
 
   TraceReader& trace_reader() { return trace_in; }

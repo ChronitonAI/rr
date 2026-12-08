@@ -4,6 +4,7 @@
 
 #include "ReplaySession.h"
 
+#include <linux/elf.h>
 #include <linux/futex.h>
 #include <syscall.h>
 #include <sys/prctl.h>
@@ -402,6 +403,27 @@ ReplaySession::shr_ptr ReplaySession::clone(ExposeEmuFsFiles expose_emufs_files)
   copy_state_to(*session, emufs(), session->emufs());
 
   return session;
+}
+
+// Replay keeps a ptracer's debug register values out of the task's real
+// debug registers, and finds the resulting traps like asynchronous signals
+// (see treat_signal_event_as_deterministic()).
+void ReplaySession::set_ptracer_x86_debug_reg(ReplayTask* t, size_t regno,
+                                              uintptr_t value) {
+  t->ptracer_debug_regs().x86[regno] = value;
+}
+
+void ReplaySession::set_ptracer_aarch64_debug_regs(
+    ReplayTask* t, int regset, const vector<uint8_t>& data) {
+  auto& regs = regset == NT_ARM_HW_BREAK
+                   ? t->ptracer_debug_regs().aarch64_break
+                   : t->ptracer_debug_regs().aarch64_watch;
+  size_t start = offsetof(ARM64Arch::user_hwdebug_state, dbg_regs[0]);
+  size_t end = min(data.size(), sizeof(regs));
+  if (end > start) {
+    memcpy(reinterpret_cast<uint8_t*>(&regs) + start, data.data() + start,
+           end - start);
+  }
 }
 
 /**
@@ -1502,6 +1524,14 @@ static bool treat_signal_event_as_deterministic(const SignalEvent& ev) {
   if (ev.siginfo.si_signo == SIGSEGV && ev.siginfo.si_code == SEGV_PKUERR) {
     // We don't set up memory protection key state, so pkey-triggered signals
     // won't happen.
+    return false;
+  }
+  if (ev.siginfo.si_signo == SIGTRAP &&
+      (ev.siginfo.si_code == TRAP_HWBKPT || ev.siginfo.si_code == TRAP_TRACE)) {
+    // A ptracer's hardware breakpoint or watchpoint trap: TRAP_HWBKPT, or on
+    // x86 TRAP_TRACE when it coincides with a singlestep (other singlestep
+    // traps are recorded as nondeterministic). We don't program the
+    // ptracer's debug registers, so these traps won't happen.
     return false;
   }
   return ev.deterministic == DETERMINISTIC_SIG;

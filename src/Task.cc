@@ -64,9 +64,6 @@ using namespace std;
 
 namespace rr {
 
-static const unsigned int NUM_X86_DEBUG_REGS = 8;
-static const unsigned int NUM_X86_WATCHPOINTS = 4;
-
 Task::Task(Session& session, pid_t _tid, pid_t _rec_tid, uint32_t serial,
            SupportedArch a)
     : scratch_ptr(),
@@ -608,8 +605,9 @@ static void ptrace_syscall_exit_legacy_arch(Task* t, Task* tracee, const Registe
             sizeof(data);
         // Recording writes the value when the syscall enters (see
         // prepare_ptrace_legacy()).
-        if (t->session().is_replaying()) {
-          tracee->set_x86_debug_reg(regno, data);
+        if (ReplaySession* replay = t->session().as_replay()) {
+          replay->set_ptracer_x86_debug_reg(static_cast<ReplayTask*>(tracee),
+                                            regno, data);
         }
       }
       break;
@@ -890,14 +888,11 @@ void Task::on_syscall_exit_arch(int syscallno, const Registers& regs) {
             case NT_ARM_HW_BREAK: {
               // Recording writes the values when the syscall enters (see
               // ptrace_set_hw_debug_regs()).
-              if (!session().is_replaying()) {
-                break;
+              if (ReplaySession* replay = session().as_replay()) {
+                replay->set_ptracer_aarch64_debug_regs(
+                    static_cast<ReplayTask*>(tracee), (int)regs.arg3(),
+                    ptrace_get_regs_set<Arch>(this, regs, 0));
               }
-              auto set = ptrace_get_regs_set<Arch>(this, regs, 0);
-              struct iovec iov = { set.data(),
-                                   min(set.size(),
-                                       sizeof(ARM64Arch::user_hwdebug_state)) };
-              tracee->fallible_ptrace(PTRACE_SETREGSET, regs.arg3(), &iov);
               break;
             }
             case NT_ARM_PACA_KEYS: {
@@ -1535,7 +1530,12 @@ TrapReasons Task::compute_trap_reasons() {
         as->has_any_watchpoint_changes() || (DS_WATCHPOINT_ANY & status);
   } else if (arch() == aarch64) {
     reasons.watchpoint = false;
-    reasons.singlestep = si.si_code == TRAP_TRACE;
+    // A singlestep that starts at a breakpoint instruction stops there
+    // without executing it, with TRAP_BRKPT.
+    reasons.singlestep = si.si_code == TRAP_TRACE ||
+                         (si.si_code == TRAP_BRKPT &&
+                          is_singlestep_resume(how_last_execution_resumed) &&
+                          ip() == address_of_last_execution_resume);
     reasons.watchpoint = si.si_code == TRAP_HWBKPT;
     if (reasons.watchpoint) {
       as->notify_watchpoint_fired(0, remote_ptr<void>((uintptr_t)si.si_addr),

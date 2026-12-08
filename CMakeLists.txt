@@ -1804,6 +1804,7 @@ set(TESTS_WITH_PROGRAM
   patch_syscall_killed_task
   prctl_tsc
   priority
+  ptrace_hw_traps_gdb
   ptrace_remote_unmap
   x86/rcp_rsqrt_memory_operands
   x86/rdtsc_loop
