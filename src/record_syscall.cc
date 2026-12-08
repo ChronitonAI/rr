@@ -2679,6 +2679,38 @@ static void ptrace_verify_set_reg_set(RecordTask* t, size_t min_size,
   syscall_state.emulate_result(0);
 }
 
+/**
+ * Writes the ptracer's NT_ARM_HW_BREAK or NT_ARM_HW_WATCH slots now, so the
+ * ptracer gets the kernel's result. The kernel can reject a slot after
+ * writing earlier ones. Then this restores them, so that a failed write
+ * changes nothing, as replay assumes.
+ */
+template <typename Arch>
+static void ptrace_set_hw_debug_regs(RecordTask* t, RecordTask* tracee,
+                                     TaskSyscallState& syscall_state) {
+  long which = t->regs().arg3();
+  auto iov = t->read_mem(remote_ptr<typename Arch::iovec>(t->regs().arg4()));
+  // The kernel checks the ptracer's length before it reads at most
+  // sizeof(user_hwdebug_state) bytes.
+  size_t len = min<size_t>(iov.iov_len, sizeof(ARM64Arch::user_hwdebug_state));
+  ARM64Arch::user_hwdebug_state new_regs;
+  t->read_bytes_helper(iov.iov_base.rptr(), len, &new_regs);
+  ARM64Arch::user_hwdebug_state old_regs;
+  struct iovec old_iov = { &old_regs, sizeof(old_regs) };
+  struct iovec new_iov = { &new_regs, (size_t)iov.iov_len };
+  errno = 0;
+  tracee->fallible_ptrace(PTRACE_GETREGSET, which, &old_iov);
+  tracee->fallible_ptrace(PTRACE_SETREGSET, which, &new_iov);
+  if (errno && errno != ESRCH) {
+    int err = errno;
+    old_iov.iov_len = len;
+    tracee->fallible_ptrace(PTRACE_SETREGSET, which, &old_iov);
+    syscall_state.emulate_result(-err);
+    return;
+  }
+  syscall_state.emulate_result(0);
+}
+
 static bool verify_ptrace_options(RecordTask* t,
                                   TaskSyscallState& syscall_state) {
   // We "support" PTRACE_O_SYSGOOD because we don't support PTRACE_SYSCALL yet
@@ -2836,6 +2868,17 @@ static void prepare_ptrace_legacy(RecordTask* t,
             addr >= sizeof(typename Arch::user)) {
           syscall_state.emulate_result(-EIO);
           break;
+        }
+        if (addr >= offsetof(typename Arch::user, u_debugreg[0]) &&
+            addr < offsetof(typename Arch::user, u_debugreg[8])) {
+          // The kernel can reject a debug register value. Write it now, so
+          // the ptracer gets the kernel's result.
+          size_t regno = (addr - offsetof(typename Arch::user, u_debugreg[0])) /
+                         sizeof(typename Arch::unsigned_word);
+          if (!tracee->set_x86_debug_reg(regno, t->regs().arg4())) {
+            syscall_state.emulate_result(-errno);
+            break;
+          }
         }
         syscall_state.emulate_result(0);
       }
@@ -3200,9 +3243,7 @@ static Switchable prepare_ptrace(RecordTask* t,
           }
           RecordTask* tracee = verify_ptrace_target(t, syscall_state, tid);
           if (tracee) {
-            ptrace_verify_set_reg_set<Arch>(
-                t, offsetof(ARM64Arch::user_hwdebug_state, dbg_regs[0]),
-                syscall_state);
+            ptrace_set_hw_debug_regs<Arch>(t, tracee, syscall_state);
           }
           break;
         }

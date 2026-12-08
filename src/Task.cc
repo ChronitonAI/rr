@@ -606,7 +606,11 @@ static void ptrace_syscall_exit_legacy_arch(Task* t, Task* tracee, const Registe
         size_t regno =
             (addr - offsetof(typename Arch::user, u_debugreg[0])) /
             sizeof(data);
-        tracee->set_x86_debug_reg(regno, data);
+        // Recording writes the value when the syscall enters (see
+        // prepare_ptrace_legacy()).
+        if (t->session().is_replaying()) {
+          tracee->set_x86_debug_reg(regno, data);
+        }
       }
       break;
     }
@@ -884,13 +888,16 @@ void Task::on_syscall_exit_arch(int syscallno, const Registers& regs) {
             }
             case NT_ARM_HW_WATCH:
             case NT_ARM_HW_BREAK: {
-              auto set = ptrace_get_regs_set<Arch>(
-                  this, regs, offsetof(ARM64Arch::user_hwdebug_state, dbg_regs[0]));
-              ASSERT(this, set.size() >= sizeof(int));
-              tracee->set_aarch64_debug_regs((int)regs.arg3(),
-                (ARM64Arch::user_hwdebug_state*)set.data(),
-                (set.size() - offsetof(ARM64Arch::user_hwdebug_state, dbg_regs[0]))/
-                  2*sizeof(ARM64Arch::hw_bp));
+              // Recording writes the values when the syscall enters (see
+              // ptrace_set_hw_debug_regs()).
+              if (!session().is_replaying()) {
+                break;
+              }
+              auto set = ptrace_get_regs_set<Arch>(this, regs, 0);
+              struct iovec iov = { set.data(),
+                                   min(set.size(),
+                                       sizeof(ARM64Arch::user_hwdebug_state)) };
+              tracee->fallible_ptrace(PTRACE_SETREGSET, regs.arg3(), &iov);
               break;
             }
             case NT_ARM_PACA_KEYS: {
