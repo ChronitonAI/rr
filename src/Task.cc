@@ -2168,6 +2168,24 @@ bool Task::set_debug_regs(const HardwareWatchpoints& regs) {
   return ret;
 }
 
+bool Task::set_debug_regs_breakpoint(remote_code_ptr ip) {
+  if (!set_debug_regs(vm()->get_hw_watchpoints())) {
+    return false;
+  }
+  HardwareWatchpoints regs = current_hardware_watchpoints;
+  regs.push_back(WatchConfig(ip.to_data_ptr<void>(), is_x86ish(arch()) ? 1 : 4,
+                             WATCH_EXEC));
+  if (set_debug_regs_internal(this, regs)) {
+    return true;
+  }
+  clear_debug_regs_breakpoint();
+  return false;
+}
+
+void Task::clear_debug_regs_breakpoint() {
+  set_debug_regs_internal(this, current_hardware_watchpoints);
+}
+
 static void set_thread_area(std::vector<X86Arch::user_desc>& thread_areas_,
                             X86Arch::user_desc desc) {
   for (auto& t : thread_areas_) {
