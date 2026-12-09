@@ -465,6 +465,9 @@ private:
                                   const StepConstraints& constraints,
                                   Ticks ticks,
                                   remote_code_ptr in_syscallbuf_syscall_hook);
+  bool advance_to_ptracer_hw_trap(ReplayTask* t,
+                                  const StepConstraints& constraints,
+                                  Ticks ticks, Completion* completion);
   void prepare_syscallbuf_records(ReplayTask* t, Ticks ticks);
   Completion flush_syscallbuf(ReplayTask* t,
                               const StepConstraints& constraints);

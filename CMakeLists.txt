@@ -1413,6 +1413,7 @@ set(BASIC_TESTS
   ptrace_exec_multithreaded
   ptrace_group_stop
   ptrace_hw_traps
+  ptrace_hw_traps_jit
   ptrace_interrupt_syscall
   ptrace_kill_grandtracee
   ptrace_restart_syscall
@@ -1974,6 +1975,8 @@ set(TESTS_WITHOUT_PROGRAM
   personality_chaos
   post_exec_fpu_regs
   proc_maps
+  ptrace_hw_traps_checkpoint
+  ptrace_hw_traps_gdb_order
   read_bad_mem
   record_replay
   remove_watchpoint

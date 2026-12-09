@@ -120,6 +120,21 @@ public:
                                               bool account_for_execve);
   static bool next_event_is_execve_exit(ReplayTask* rt);
 
+  /**
+   * The x86 debug registers this task's ptracer set: DR0-DR3 and DR7.
+   * |known| is false in session clones, where replay may have missed some
+   * of the ptracer's writes.
+   */
+  struct PtracerX86DebugRegs {
+    uintptr_t addr[4] = {};
+    uintptr_t dr7 = 0;
+    bool known = true;
+  };
+  const PtracerX86DebugRegs& ptracer_x86_debug_regs() const {
+    return ptracer_x86_debug_regs_;
+  }
+  void set_ptracer_x86_debug_reg(size_t regno, uintptr_t value);
+
 private:
   template <typename Arch> void init_buffers_arch();
 
@@ -135,6 +150,8 @@ private:
   // Records the raw-data writes (other than mappings) performed by the
   // last execve syscall for this task.
   std::vector<TraceReader::RawData> post_exec_writes_;
+
+  PtracerX86DebugRegs ptracer_x86_debug_regs_;
 };
 
 } // namespace rr

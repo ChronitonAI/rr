@@ -87,6 +87,8 @@ void ReplayTask::init_buffers() {
 
 void ReplayTask::post_exec_syscall(const string& replay_exe, const string& original_replay_exe) {
   Task::post_exec(replay_exe);
+  // execve clears the debug registers a ptracer set.
+  ptracer_x86_debug_regs_ = PtracerX86DebugRegs();
 
   // Perform post-exec-syscall tasks now (e.g. opening mem_fd) before we
   // switch registers. This lets us perform AutoRemoteSyscalls using the
@@ -327,7 +329,18 @@ void ReplayTask::will_resume_execution(ResumeRequest, WaitRequest, TicksRequest,
   set_regs(r);
 }
 
+void ReplayTask::set_ptracer_x86_debug_reg(size_t regno, uintptr_t value) {
+  if (regno < 4) {
+    ptracer_x86_debug_regs_.addr[regno] = value;
+  } else if (regno == 7) {
+    ptracer_x86_debug_regs_.dr7 = value;
+  }
+}
+
 bool ReplayTask::post_vm_clone(CloneReason reason, int flags, Task* origin) {
+  if (reason != TRACEE_CLONE) {
+    ptracer_x86_debug_regs_.known = false;
+  }
   if (Task::post_vm_clone(reason, flags, origin) &&
       reason == TRACEE_CLONE &&
       trace_reader().preload_thread_locals_recorded()) {

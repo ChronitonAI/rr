@@ -13,8 +13,8 @@ static const char phases[] = "abcdh";
 /* The number of SIGTRAPs the parent expects in each phase */
 static const int expected_traps[] = { 3, 3, 1, 2, 2 };
 #else
-static const char phases[] = "abcd";
-static const int expected_traps[] = { 3, 3, 1, 2 };
+static const char phases[] = "abcdz";
+static const int expected_traps[] = { 3, 3, 1, 2, 1 };
 #endif
 
 static volatile unsigned char watch_b;
@@ -31,6 +31,8 @@ static int __attribute__((noinline)) exec_target2(int x) { return x + 7; }
 static unsigned char watch_h;
 extern char h_store[];
 extern char h_after[];
+#else
+static uint8_t zva_block[2048] __attribute__((aligned(2048)));
 #endif
 
 static int __attribute__((noinline)) run_phase(char phase, int acc) {
@@ -73,6 +75,12 @@ static int __attribute__((noinline)) run_phase(char phase, int acc) {
                            : "memory");
       acc += watch_h;
       break;
+#else
+    case 'z':
+      /* A write watchpoint on a byte that DC ZVA zeroes. si_addr is the
+         start of the zeroed block. */
+      __asm__ __volatile__("dc zva, %0" : : "r"(zva_block + 41) : "memory");
+      break;
 #endif
   }
   return acc;
@@ -100,6 +108,10 @@ static void arm(char phase) {
     case 'h':
       ptrace_set_hw_slot(child, 0, HW_EXEC, (uintptr_t)h_store, 1);
       break;
+#else
+    case 'z':
+      ptrace_set_hw_slot(child, 0, HW_WRITE, (uintptr_t)zva_block + 40, 1);
+      break;
 #endif
   }
 }
@@ -122,6 +134,9 @@ static void check_trap(char phase, int trap, uintptr_t ip, int code,
     case 'h':
       test_assert(slots == 0x1);
       test_assert(ip == (uintptr_t)(trap == 0 ? h_store : h_after));
+      break;
+#else
+    case 'z':
       break;
 #endif
     default:

@@ -99,22 +99,4 @@ for i in range(ITERATIONS):
 send_gdb('c')
 expect_stop('Breakpoint 3, traps_done', 'received signal', 'extra signal')
 
-# A gdb watchpoint on the bytes of the ptracer's write watchpoint. gdb
-# reports both, in either order: x86 traps after the access, aarch64
-# before it.
-send_gdb('restart 1')
-expect_gdb('stopped')
-send_gdb('awatch -l ptracer_watched')
-expect_gdb(r'Hardware access \(read/write\) watchpoint 6')
-send_gdb('c')
-expect_stop('received signal SIGTRAP', 'atchpoint|Breakpoint',
-            'missing the ptracer\'s execute breakpoint trap')
-stops = set()
-for i in range(2):
-    send_gdb('c')
-    stops.add(expect_list([re.compile('received signal SIGTRAP'),
-                           re.compile('watchpoint 6: -location ptracer_watched')]))
-if stops != {0, 1}:
-    failed('missing the ptracer\'s write watchpoint trap or the gdb watchpoint')
-
 ok()

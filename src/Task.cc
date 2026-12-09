@@ -601,9 +601,17 @@ static void ptrace_syscall_exit_legacy_arch(Task* t, Task* tracee, const Registe
         Registers r = tracee->regs();
         r.write_register_by_user_offset(addr, data);
         tracee->set_regs(r);
+      } else if (addr >= offsetof(typename Arch::user, u_debugreg[0]) &&
+                 addr < offsetof(typename Arch::user, u_debugreg[8]) &&
+                 t->session().is_replaying()) {
+        // Recording writes a debug register when the syscall enters (see
+        // prepare_ptrace_legacy()). Replay doesn't write it, but keeps the
+        // value.
+        size_t regno = (addr - offsetof(typename Arch::user, u_debugreg[0])) /
+                       sizeof(data);
+        static_cast<ReplayTask*>(tracee)->set_ptracer_x86_debug_reg(regno,
+                                                                    data);
       }
-      // Recording writes a debug register when the syscall enters (see
-      // prepare_ptrace_legacy()), and replay doesn't write it.
       break;
     }
     default:
@@ -2154,21 +2162,25 @@ bool Task::set_debug_regs(const HardwareWatchpoints& regs) {
   return ret;
 }
 
-bool Task::set_debug_regs_breakpoint(remote_code_ptr ip) {
+bool Task::set_extra_debug_regs(const HardwareWatchpoints& extra) {
   if (!set_debug_regs(vm()->get_hw_watchpoints())) {
     return false;
   }
   HardwareWatchpoints regs = current_hardware_watchpoints;
-  regs.push_back(WatchConfig(ip.to_data_ptr<void>(), is_x86ish(arch()) ? 1 : 4,
-                             WATCH_EXEC));
+  regs.insert(regs.end(), extra.begin(), extra.end());
   if (set_debug_regs_internal(this, regs)) {
     return true;
   }
-  clear_debug_regs_breakpoint();
+  clear_extra_debug_regs();
   return false;
 }
 
-void Task::clear_debug_regs_breakpoint() {
+bool Task::set_debug_regs_breakpoint(remote_code_ptr ip) {
+  return set_extra_debug_regs({ WatchConfig(
+      ip.to_data_ptr<void>(), is_x86ish(arch()) ? 1 : 4, WATCH_EXEC) });
+}
+
+void Task::clear_extra_debug_regs() {
   set_debug_regs_internal(this, current_hardware_watchpoints);
 }
 

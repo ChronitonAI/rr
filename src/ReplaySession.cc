@@ -1259,7 +1259,7 @@ Completion ReplaySession::emulate_async_signal(
         if (did_set_debug_regs_breakpoint) {
           // Keep DR6 for diagnose_debugger_trap().
           uintptr_t dr6 = is_x86ish(t->arch()) ? t->x86_debug_status() : 0;
-          t->clear_debug_regs_breakpoint();
+          t->clear_extra_debug_regs();
           t->set_x86_debug_status(dr6);
         }
         return INCOMPLETE;
@@ -1329,7 +1329,7 @@ Completion ReplaySession::emulate_async_signal(
     }
     did_set_bpf_breakpoint = false;
     if (did_set_debug_regs_breakpoint) {
-      t->clear_debug_regs_breakpoint();
+      t->clear_extra_debug_regs();
       did_set_debug_regs_breakpoint = false;
     }
 
@@ -1435,6 +1435,194 @@ Completion ReplaySession::emulate_async_signal(
     }
 
     guard_overshoot(t, regs, ticks, ticks_left, mismatched_regs_ptr);
+  }
+}
+
+/**
+ * Fills |extra| with breakpoints or watchpoints that |t| hits at the latest
+ * at the ptracer's hardware trap that the current event records with
+ * |si| and |regs|. Returns false when replay doesn't know any.
+ */
+static bool ptracer_hw_trap_debug_regs(ReplayTask* t, const siginfo_t& si,
+                                       const Registers& regs,
+                                       Task::HardwareWatchpoints* extra) {
+  remote_ptr<void> ip = regs.ip().to_data_ptr<void>();
+  if (t->arch() == aarch64) {
+    // si_addr is the pc for a breakpoint. For a watchpoint it's an address
+    // the instruction accesses: the first watched byte, or the start of a
+    // DC ZVA block.
+    remote_ptr<void> addr((uintptr_t)si.si_addr);
+    extra->push_back(addr == ip ? WatchConfig(addr, 4, WATCH_EXEC)
+                                : WatchConfig(addr, 1, WATCH_READWRITE));
+    return true;
+  }
+  // On x86 si_addr is the ip. The trap is the ptracer's execute breakpoint
+  // at the ip if it has one, or else one of its data watchpoints.
+  const ReplayTask::PtracerX86DebugRegs& dr = t->ptracer_x86_debug_regs();
+  if (!dr.known) {
+    return false;
+  }
+  for (int i = 0; i < 4; ++i) {
+    WatchType type = (WatchType)((dr.dr7 >> (16 + 4 * i)) & 3);
+    if (((dr.dr7 >> (2 * i)) & 3) && type == WATCH_EXEC &&
+        dr.addr[i] == ip.as_int()) {
+      extra->push_back(WatchConfig(ip, 1, WATCH_EXEC));
+      return true;
+    }
+  }
+  for (int i = 0; i < 4; ++i) {
+    static const size_t len_bytes[] = { 1, 2, 8, 4 };
+    WatchType type = (WatchType)((dr.dr7 >> (16 + 4 * i)) & 3);
+    if (((dr.dr7 >> (2 * i)) & 3) && type != WATCH_EXEC) {
+      extra->push_back(WatchConfig(remote_ptr<void>(dr.addr[i]),
+                                   len_bytes[(dr.dr7 >> (18 + 4 * i)) & 3],
+                                   type));
+    }
+  }
+  return !extra->empty();
+}
+
+namespace {
+
+enum PtracerHwTrapStop { FAST_PATH_TRAP, DEBUGGER_TRAP, OTHER_STOP };
+
+} // anonymous namespace
+
+/**
+ * Removes the debug registers |extra| that set_extra_debug_regs() added
+ * after |t| stopped, and returns why |t| stopped:
+ * - FAST_PATH_TRAP: a SIGTRAP of |extra|, also when on aarch64 one of rr's
+ *   data watchpoints triggered too. Before the target, that watchpoint
+ *   traps again in the step over the instruction; at the target, it traps
+ *   before the access, after emulate_async_signal()'s breakpoint there.
+ * - DEBUGGER_TRAP: any other SIGTRAP, e.g. of rr's watchpoints or a
+ *   debugger breakpoint.
+ * - OTHER_STOP: anything else.
+ */
+static PtracerHwTrapStop clear_fast_path_debug_regs(
+    ReplayTask* t, const Task::HardwareWatchpoints& extra) {
+  if (t->stop_sig() != SIGTRAP) {
+    t->clear_extra_debug_regs();
+    return OTHER_STOP;
+  }
+  Task::HardwareWatchpoints watchpoints = t->vm()->get_hw_watchpoints();
+  if (is_x86ish(t->arch())) {
+    // set_extra_debug_regs() puts |extra| after rr's watchpoints.
+    uintptr_t ours = (((uintptr_t)1 << extra.size()) - 1) << watchpoints.size();
+    uintptr_t dr6 = t->x86_debug_status();
+    t->clear_extra_debug_regs();
+    // Keep the other bits for diagnose_debugger_trap().
+    t->set_x86_debug_status(dr6 & ~ours);
+    return (dr6 & ours) && !(dr6 & ~ours & (DS_WATCHPOINT_ANY | DS_SINGLESTEP))
+               ? FAST_PATH_TRAP
+               : DEBUGGER_TRAP;
+  }
+  t->clear_extra_debug_regs();
+  const siginfo_t& si = t->get_siginfo();
+  if (si.si_code != TRAP_HWBKPT) {
+    return DEBUGGER_TRAP;
+  }
+  // An execute trap's si_addr is the pc.
+  remote_ptr<void> addr((uintptr_t)si.si_addr);
+  for (auto& w : watchpoints) {
+    if (w.type == WATCH_EXEC &&
+        MemoryRange(w.addr, w.num_bytes).contains(addr)) {
+      return DEBUGGER_TRAP;
+    }
+  }
+  return FAST_PATH_TRAP;
+}
+
+/**
+ * If the current event is a hardware breakpoint or watchpoint trap of |t|'s
+ * ptracer, try to advance |t| to it with breakpoints or watchpoints that
+ * |t| hits there at the latest, in debug registers that rr's watchpoints
+ * leave free. Returns true when |t| reached the trap (*completion =
+ * COMPLETE) or stopped for the debugger (INCOMPLETE), and false when
+ * emulate_async_signal() has to continue from where |t| is now.
+ */
+bool ReplaySession::advance_to_ptracer_hw_trap(
+    ReplayTask* t, const StepConstraints& constraints, Ticks ticks,
+    Completion* completion) {
+  const Event& ev = trace_frame.event();
+  if (ev.type() != EV_SIGNAL || ev.Signal().siginfo.si_signo != SIGTRAP ||
+      ev.Signal().siginfo.si_code != TRAP_HWBKPT ||
+      ev.Signal().deterministic != DETERMINISTIC_SIG ||
+      constraints.command != RUN_CONTINUE || t->remix_execution_enabled()) {
+    return false;
+  }
+  const Registers& regs = trace_frame.regs();
+  // Two cases go to emulate_async_signal(): a breakpoint at the target's ip,
+  // where it stops before finishing the step (ReplayTimeline seeks to a
+  // mark at the trap that way), and an x86 string instruction there, where
+  // a watchpoint can trap some iterations after the access, at another
+  // iteration than during recording.
+  if (t->vm()->get_breakpoint_type_at_addr(regs.ip()) != BKPT_NONE ||
+      (is_x86ish(t->arch()) && is_x86_string_instruction_at(t, regs.ip()))) {
+    return false;
+  }
+  Task::HardwareWatchpoints extra;
+  if (ticks <= t->tick_count() ||
+      !ptracer_hw_trap_debug_regs(t, ev.Signal().siginfo, regs, &extra) ||
+      !t->set_extra_debug_regs(extra)) {
+    return false;
+  }
+  Registers mismatched_regs;
+  const Registers* mismatched_regs_ptr = nullptr;
+  remote_code_ptr last_hit_ip;
+  Ticks last_hit_ticks = -1;
+  while (true) {
+    Ticks ticks_left = ticks - t->tick_count();
+    ASSERT(t, ticks_left >= 0)
+        << "Ran past the ptracer's hardware trap at ticks " << ticks;
+    // |extra| stops |t| at the target at the latest. The ticks interrupt
+    // comes after it, so it doesn't stop |t| a second time there.
+    continue_or_step(t, constraints,
+                     (TicksRequest)min<Ticks>(MAX_TICKS_REQUEST, ticks_left + 1));
+    guard_unexpected_signal(t);
+    if (is_ignored_signal(t->stop_sig())) {
+      continue;
+    }
+    bool at_target = is_same_execution_point(
+        t, regs, trace_frame.extra_regs(), ticks - t->tick_count(),
+        &mismatched_regs, &mismatched_regs_ptr, false);
+    switch (clear_fast_path_debug_regs(t, extra)) {
+      case FAST_PATH_TRAP:
+        break;
+      case DEBUGGER_TRAP:
+        *completion = INCOMPLETE;
+        return true;
+      case OTHER_STOP:
+        return false;
+    }
+    if (at_target) {
+      LOG(debug) << "  reached ptracer hardware trap";
+      *completion = COMPLETE;
+      return true;
+    }
+    // An earlier hit. Resume after it, unless it made no progress.
+    if (t->ip() == last_hit_ip && t->tick_count() == last_hit_ticks) {
+      return false;
+    }
+    last_hit_ip = t->ip();
+    last_hit_ticks = t->tick_count();
+    if (t->arch() == aarch64) {
+      // aarch64 traps before the instruction runs. Step over it.
+      do {
+        continue_or_step(t, StepConstraints(RUN_SINGLESTEP),
+                         RESUME_UNLIMITED_TICKS);
+      } while (is_ignored_signal(t->stop_sig()));
+      if (t->stop_sig() != SIGTRAP) {
+        return false;
+      }
+      if (t->get_siginfo().si_code != TRAP_TRACE) {
+        *completion = INCOMPLETE;
+        return true;
+      }
+    }
+    if (!t->set_extra_debug_regs(extra)) {
+      return false;
+    }
   }
 }
 
@@ -2110,7 +2298,13 @@ Completion ReplaySession::try_one_trace_step(
       return emulate_deterministic_signal(t, current_step.target.signo,
                                           constraints);
     case TSTEP_PROGRAM_ASYNC_SIGNAL_INTERRUPT: {
-      Completion completion = emulate_async_signal(t, constraints, current_step.target.ticks, current_step.target.in_syscallbuf_syscall_hook);
+      Completion completion;
+      if (!advance_to_ptracer_hw_trap(t, constraints, current_step.target.ticks,
+                                      &completion)) {
+        completion = emulate_async_signal(
+            t, constraints, current_step.target.ticks,
+            current_step.target.in_syscallbuf_syscall_hook);
+      }
       if (completion == COMPLETE) {
         remote_code_ptr rseq_new_ip = t->ip();
         bool invalid_rseq_cs;

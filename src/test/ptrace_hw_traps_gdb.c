@@ -50,6 +50,8 @@ int main(void) {
     for (i = 0; i < ITERATIONS; ++i) {
       exec_target();
       between_traps();
+      /* A read the ptracer's write watchpoint doesn't trap */
+      test_assert(ptracer_watched == i - 1 || i == 0);
       ptracer_watched = i;
       gdb_watched = i + 1;
     }

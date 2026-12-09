@@ -665,12 +665,13 @@ public:
 
   /**
    * Programs the debug registers with the address space's hardware
-   * watchpoints plus an execute breakpoint at |ip|. Returns false when no
-   * debug register is free for it. clear_debug_regs_breakpoint() removes
-   * it.
+   * watchpoints plus |extra|. Returns false when not enough debug registers
+   * are free for them. clear_extra_debug_regs() removes them.
    */
+  bool set_extra_debug_regs(const HardwareWatchpoints& extra);
+  /** set_extra_debug_regs() with an execute breakpoint at |ip| */
   bool set_debug_regs_breakpoint(remote_code_ptr ip);
-  void clear_debug_regs_breakpoint();
+  void clear_extra_debug_regs();
 
   bool set_aarch64_debug_regs(int which, ARM64Arch::user_hwdebug_state *regs, size_t nregs);
   bool get_aarch64_debug_regs(int which, ARM64Arch::user_hwdebug_state *regs);
