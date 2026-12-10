@@ -1521,6 +1521,36 @@ bool PerfCounters::try_set_hardware_breakpoint(const Registers& regs) {
   return true;
 }
 
+ScopedFd PerfCounters::open_hw_breakpoint(pid_t tid, uintptr_t addr,
+                                          uint32_t bp_type, uint64_t bp_len) {
+  struct perf_event_attr attr = init_hw_breakpoint_attr();
+  attr.bp_type = bp_type;
+  if (bp_type != HW_BREAKPOINT_X) {
+    attr.bp_len = bp_len;
+  }
+  attr.bp_addr = addr;
+  attr.disabled = 0;
+  int fd = syscall(__NR_perf_event_open, &attr, tid, -1, -1,
+                   PERF_FLAG_FD_CLOEXEC);
+  if (fd < 0) {
+    return ScopedFd();
+  }
+  ScopedFd ret(fd);
+
+  struct f_owner_ex own;
+  own.type = F_OWNER_TID;
+  own.pid = tid;
+  if (fcntl(ret, F_SETOWN_EX, &own)) {
+    FATAL() << "Failed to SETOWN_EX hardware breakpoint fd";
+  }
+  make_counter_async(ret, SIGTRAP);
+  return ret;
+}
+
+uint64_t PerfCounters::read_hw_breakpoint_count(ScopedFd& fd) {
+  return read_counter(fd);
+}
+
 uint64_t PerfCounters::bpf_skips() const {
 #ifdef BPF
   if (!bpf) {

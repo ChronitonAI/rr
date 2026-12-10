@@ -205,6 +205,19 @@ public:
   bool try_set_hardware_breakpoint(const Registers& regs);
   uint64_t bpf_skips() const;
 
+  /**
+   * Open a perf hardware breakpoint event for task `tid` at `addr`, with
+   * `bp_type` and `bp_len` as in perf_event_attr (`bp_len` is ignored for
+   * HW_BREAKPOINT_X). Each time the breakpoint triggers, the event's count
+   * (read_hw_breakpoint_count()) increments and the kernel sends the task a
+   * SIGTRAP with si_code SI_SIGIO. The event holds a debug register until
+   * its fd is closed. Returns a closed fd and sets errno if the kernel
+   * rejects the event, e.g. ENOSPC when no debug register is free.
+   */
+  static ScopedFd open_hw_breakpoint(pid_t tid, uintptr_t addr,
+                                     uint32_t bp_type, uint64_t bp_len);
+  static uint64_t read_hw_breakpoint_count(ScopedFd& fd);
+
 private:
   template <typename Arch> void reset_arch_extras(int pmu_index);
 

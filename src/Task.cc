@@ -4,6 +4,7 @@
 #include <limits.h>
 #include <linux/capability.h>
 #include <linux/elf.h>
+#include <linux/hw_breakpoint.h>
 #include <linux/ipc.h>
 #include <linux/net.h>
 #include <linux/perf_event.h>
@@ -1184,6 +1185,11 @@ void Task::post_exec(const string& exe_file) {
   thread_areas_.clear();
   memset(&thread_locals, 0, sizeof(thread_locals));
 
+  // The kernel clears ptrace debug registers at exec, and our perf
+  // breakpoint events would keep watching the old addresses.
+  hardware_watchpoint_events.clear();
+  current_hardware_watchpoints.clear();
+
   as = session().create_vm(this, exe_file, as->uid().exec_count() + 1);
   // It's barely-documented, but Linux unshares the fd table on exec
   fds = fds->clone();
@@ -1352,7 +1358,16 @@ bool Task::set_x86_debug_reg(size_t regno, uintptr_t value) {
 }
 
 uintptr_t Task::x86_debug_status() {
-  return fallible_ptrace(PTRACE_PEEKUSER, dr_user_word_offset(6), nullptr);
+  uintptr_t status =
+      fallible_ptrace(PTRACE_PEEKUSER, dr_user_word_offset(6), nullptr);
+  for (size_t i = 0; i < hardware_watchpoint_events.size(); ++i) {
+    auto& event = hardware_watchpoint_events[i];
+    if (event.fd.is_open() &&
+        PerfCounters::read_hw_breakpoint_count(event.fd) != event.count) {
+      status |= uintptr_t(1) << i;
+    }
+  }
+  return status;
 }
 #else
 #define FATAL_X86_ONLY() FATAL() << "Reached x86-only code path on non-x86 architecture";
@@ -1446,6 +1461,11 @@ bool Task::get_aarch64_debug_regs(int, ARM64Arch::user_hwdebug_state *regs) {
 void Task::set_x86_debug_status(uintptr_t status) {
   if (arch() == x86 || arch() == x86_64) {
     set_x86_debug_reg(6, status);
+    for (auto& event : hardware_watchpoint_events) {
+      if (event.fd.is_open()) {
+        event.count = PerfCounters::read_hw_breakpoint_count(event.fd);
+      }
+    }
   }
 }
 
@@ -1558,7 +1578,8 @@ TrapReasons Task::compute_trap_reasons() {
           << si;
     }
     // If we got a SIGTRAP via a FASYNC signal it must be our bpf-enabled
-    // hardware breakpoint.
+    // hardware breakpoint. (On x86 our hardware watchpoints send them too,
+    // and they set reasons.watchpoint above.)
     reasons.breakpoint |= si.si_code == SI_SIGIO;
   }
   return reasons;
@@ -1933,126 +1954,69 @@ void Task::set_extra_regs(const ExtraRegisters& regs) {
   }
 }
 
-enum WatchBytesX86 {
-  BYTES_1 = 0x00,
-  BYTES_2 = 0x01,
-  BYTES_4 = 0x03,
-  BYTES_8 = 0x02
-};
-static WatchBytesX86 num_bytes_to_dr_len(size_t num_bytes) {
-  switch (num_bytes) {
-    case 1:
-      return BYTES_1;
-    case 2:
-      return BYTES_2;
-    case 4:
-      return BYTES_4;
-    case 8:
-      return BYTES_8;
-    default:
-      FATAL() << "Unsupported breakpoint size " << num_bytes;
-      return WatchBytesX86(-1); // not reached
+static uint32_t perf_bp_type(WatchType type) {
+  switch (type) {
+    case WATCH_EXEC:
+      return HW_BREAKPOINT_X;
+    case WATCH_WRITE:
+      return HW_BREAKPOINT_W;
+    case WATCH_READWRITE:
+      return HW_BREAKPOINT_RW;
   }
+  FATAL() << "Unknown watch type " << type;
+  return 0;
 }
 
-struct DebugControl {
-  uintptr_t dr0_local : 1;
-  uintptr_t dr0_global : 1;
-  uintptr_t dr1_local : 1;
-  uintptr_t dr1_global : 1;
-  uintptr_t dr2_local : 1;
-  uintptr_t dr2_global : 1;
-  uintptr_t dr3_local : 1;
-  uintptr_t dr3_global : 1;
-
-  uintptr_t ignored : 8;
-
-  WatchType dr0_type : 2;
-  WatchBytesX86 dr0_len : 2;
-  WatchType dr1_type : 2;
-  WatchBytesX86 dr1_len : 2;
-  WatchType dr2_type : 2;
-  WatchBytesX86 dr2_len : 2;
-  WatchType dr3_type : 2;
-  WatchBytesX86 dr3_len : 2;
-
-  void enable(size_t index, WatchBytesX86 size, WatchType type) {
-    switch (index) {
-#define CASE(_i)                                                  \
-      case _i:                                                    \
-        dr##_i##_local = 1;                                       \
-        dr##_i##_global = 0;                                      \
-        dr##_i##_type = type;                                     \
-        dr##_i##_len = size;                                      \
-        break
-      CASE(0);
-      CASE(1);
-      CASE(2);
-      CASE(3);
-#undef CASE
-      default:
-        FATAL() << "Invalid index";
-    }
-  }
-};
-
-static_assert(sizeof(DebugControl) == sizeof(uintptr_t),
-              "Can't pack DebugControl");
-
-union PackedDebugControl {
-  uintptr_t packed;
-  DebugControl ctl;
-};
-
-static bool set_x86_debug_regs(Task *t, const Task::HardwareWatchpoints& regs) {
-  // Reset the debug status since we're about to change the set
-  // of programmed watchpoints.
-  t->set_x86_debug_reg(6, 0);
-
+bool Task::set_x86_debug_regs(const HardwareWatchpoints& regs) {
   if (regs.size() > NUM_X86_WATCHPOINTS) {
-    t->set_x86_debug_reg(7, 0);
+    hardware_watchpoint_events.clear();
+    set_x86_debug_status(0);
     return false;
   }
 
-  // Work around kernel bug https://bugzilla.kernel.org/show_bug.cgi?id=200965.
-  // For every watchpoint we're going to use, enable it with size 1.
-  // This will let us set the address freely without potentially triggering
-  // the kernel bug which will reject an unaligned address if the watchpoint
-  // is disabled but was non-size-1.
-  PackedDebugControl dr7;
-  dr7.packed = 0;
-  for (size_t i = 0; i < regs.size(); ++i) {
-    dr7.ctl.enable(i, BYTES_1, WATCH_EXEC);
-  }
-  t->set_x86_debug_reg(7, dr7.packed);
-  if (regs.empty()) {
-    // Don't do another redundant poke to DR7.
-    return true;
-  }
-
-  size_t index = 0;
-  for (auto reg : regs) {
-    if (!t->set_x86_debug_reg(index, reg.addr.as_int())) {
-      t->set_x86_debug_reg(7, 0);
-      return false;
+  // Keep the events of the watchpoints that stay, and close the others
+  // before opening new ones, so that their debug registers are free.
+  vector<HardwareWatchpointEvent> old_events;
+  swap(old_events, hardware_watchpoint_events);
+  for (auto& reg : regs) {
+    hardware_watchpoint_events.push_back(HardwareWatchpointEvent(reg));
+    for (auto& old_event : old_events) {
+      if (old_event.fd.is_open() && old_event.config == reg) {
+        hardware_watchpoint_events.back().fd = std::move(old_event.fd);
+        break;
+      }
     }
-    dr7.ctl.enable(index, num_bytes_to_dr_len(reg.num_bytes), reg.type);
-    ++index;
   }
-  return t->set_x86_debug_reg(7, dr7.packed);
+  old_events.clear();
+
+  bool ok = true;
+  for (auto& event : hardware_watchpoint_events) {
+    if (event.fd.is_open()) {
+      continue;
+    }
+    event.fd = PerfCounters::open_hw_breakpoint(
+        tid, event.config.addr.as_int(), perf_bp_type(event.config.type),
+        event.config.num_bytes);
+    // A task that died can't trigger its watchpoints.
+    if (!event.fd.is_open() && errno != ESRCH) {
+      LOG(debug) << "Can't open a hardware breakpoint event for "
+                 << event.config.addr << ": " << errno_name(errno);
+      ok = false;
+      break;
+    }
+  }
+  if (!ok) {
+    hardware_watchpoint_events.clear();
+  }
+  // Reset the debug status since we changed the set of programmed
+  // watchpoints.
+  set_x86_debug_status(0);
+  return ok;
 }
 
 template <typename Arch>
 static bool set_debug_regs_arch(Task* t,
                                 const Task::HardwareWatchpoints& regs);
-template <> bool set_debug_regs_arch<X86Arch>(Task* t,
-                                              const Task::HardwareWatchpoints& regs) {
-  return set_x86_debug_regs(t, regs);
-}
-template <> bool set_debug_regs_arch<X64Arch>(Task* t,
-                                              const Task::HardwareWatchpoints& regs) {
-  return set_x86_debug_regs(t, regs);
-}
 
 static void query_max_bp_wp(Task* t, ssize_t* max_bp, ssize_t* max_wp) {
   ARM64Arch::user_hwdebug_state bps;
@@ -2137,15 +2101,18 @@ template <> bool set_debug_regs_arch<ARM64Arch>(Task* t,
          t->set_aarch64_debug_regs(NT_ARM_HW_WATCH, &wps, max_wp);
 }
 
-static bool set_debug_regs_internal(Task* t, const Task::HardwareWatchpoints& regs) {
-  RR_ARCH_FUNCTION(set_debug_regs_arch, t->arch(), t, regs);
+bool Task::set_debug_regs_internal(const HardwareWatchpoints& regs) {
+  if (is_x86ish(arch())) {
+    return set_x86_debug_regs(regs);
+  }
+  return set_debug_regs_arch<ARM64Arch>(this, regs);
 }
 
 bool Task::set_debug_regs(const HardwareWatchpoints& regs) {
   if (regs == current_hardware_watchpoints) {
     return true;
   }
-  bool ret = set_debug_regs_internal(this, regs);
+  bool ret = set_debug_regs_internal(regs);
   if (ret) {
     current_hardware_watchpoints = regs;
   } else {
@@ -2908,20 +2875,9 @@ Task* Task::clone(CloneReason reason, int flags, remote_ptr<void> stack,
 
   t->post_vm_clone(reason, flags, this);
 
-  // Copy debug register values. We assume the kernel will either copy debug
-  // registers into the new task, or the debug registers will be unset
-  // in the new task. If we have no HW watchpoints then debug registers
-  // will definitely be unset in the new task so there is nothing to do.
-  if (!current_hardware_watchpoints.empty()) {
-    // Copy debug register settings into the new task so we're in a known state.
-    bool ret = set_debug_regs_internal(t, current_hardware_watchpoints);
-    if (!ret) {
-      LOG(warn) << "Failed to initialize new task's debug registers; "
-                << "this should always work since we were able to set them in the old task, "
-                << "but the new task might have been killed";
-    }
-    t->current_hardware_watchpoints = current_hardware_watchpoints;
-  }
+  // The new task starts without hardware watchpoints: the kernel doesn't
+  // copy ptrace debug registers into it, and our perf breakpoint events
+  // aren't inherited. resume_execution() programs them.
 
   return t;
 }
