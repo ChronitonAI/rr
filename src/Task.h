@@ -542,9 +542,12 @@ public:
   }
 
   /**
-   * Return the debug status (DR6 on x86). The debug status is always cleared
-   * in resume_execution() before we resume, so it always only reflects the
-   * events since the last resume. Must not be called on non-x86 architectures.
+   * Return the debug status (DR6 on x86). It has the bits of the hardware
+   * watchpoints of set_debug_regs() that triggered, as if they were debug
+   * registers 0-3 in their order (they are perf events, which don't set
+   * DR6 bits). The debug status is always cleared in resume_execution()
+   * before we resume, so it always only reflects the events since the last
+   * resume. Must not be called on non-x86 architectures.
    */
   uintptr_t x86_debug_status();
 
@@ -653,11 +656,12 @@ public:
   void set_aarch64_tls_register(uintptr_t val);
 
   /**
-   * Program the debug registers to the vector of watchpoint
-   * configurations in |reg| (also updating the debug control
-   * register appropriately).  Return true if all registers were
-   * successfully programmed, false otherwise.  Any time false
-   * is returned, the caller is guaranteed that no watchpoint
+   * Program the hardware watchpoints to the vector of watchpoint
+   * configurations in |reg|. On x86 each one is a perf breakpoint
+   * event, which holds a debug register until it's removed; elsewhere
+   * they are written to the debug registers with ptrace.  Return true if
+   * all of them were successfully programmed, false otherwise.  Any time
+   * false is returned, the caller is guaranteed that no watchpoint
    * has been enabled; either all of |regs| is enabled and true
    * is returned, or none are and false is returned.
    */
@@ -1241,6 +1245,13 @@ protected:
    */
   virtual bool post_vm_clone(CloneReason reason, int flags, Task* origin);
 
+  /**
+   * Program the hardware watchpoints in |regs| without changing
+   * current_hardware_watchpoints.
+   */
+  bool set_debug_regs_internal(const HardwareWatchpoints& regs);
+  bool set_x86_debug_regs(const HardwareWatchpoints& regs);
+
   template <typename Arch>
   void on_syscall_exit_arch(int syscallno, const Registers& regs);
 
@@ -1365,6 +1376,17 @@ protected:
   remote_code_ptr address_of_last_execution_resume;
   // Current hardware watchpoint state as programmed into debug registers
   HardwareWatchpoints current_hardware_watchpoints;
+  // On x86, the perf breakpoint event of each programmed hardware watchpoint,
+  // in the order of their debug status bits.
+  struct HardwareWatchpointEvent {
+    HardwareWatchpointEvent(const WatchConfig& config) : config(config), count(0) {}
+    WatchConfig config;
+    // Closed if the task died before the event was opened.
+    ScopedFd fd;
+    // The event's count when the debug status was last set.
+    uint64_t count;
+  };
+  std::vector<HardwareWatchpointEvent> hardware_watchpoint_events;
   ResumeRequest how_last_execution_resumed;
   // In certain circumstances, due to hardware bugs, we need to fudge the
   // cx register. If so, we record the original value here. See comments in

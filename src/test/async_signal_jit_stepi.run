@@ -1,0 +1,3 @@
+source `dirname $0`/util.sh
+record async_signal_jit$bitness
+debug_gdb_only $TESTNAME_NO_BITNESS

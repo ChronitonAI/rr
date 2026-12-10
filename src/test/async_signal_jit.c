@@ -26,12 +26,17 @@ static const char code[] = {
 #endif
 
 static void* code_page;
+static uint64_t jit_data;
+static sigjmp_buf after_sigbus;
+
+static void __attribute__((noinline)) before_jit(void) {
+  __asm__ __volatile__("" ::: "memory");
+}
 
 static void on_bus(int sig, __attribute__((unused)) siginfo_t* si,
     __attribute__((unused)) void* ctx) {
   if (sig == SIGBUS && memcmp(code, code_page, sizeof(code)) == 0) {
-    atomic_puts("EXIT-SUCCESS");
-    _exit(0);
+    siglongjmp(after_sigbus, 1);
   } else {
     const char msg[] = "replay saw invalid instruction\n";
     write(STDERR_FILENO, msg, sizeof(msg) - 1);
@@ -62,8 +67,14 @@ int main(void) {
   __builtin___clear_cache((char*)code_page, (char*)(code_page + sizeof(code)));
 
   jit_fn fn = (jit_fn)code_page;
-  fn(sigbus_page);
-
-  atomic_puts("Should have exited, but didn't");
-  return 1;
+  if (!sigsetjmp(after_sigbus, 1)) {
+    before_jit();
+    fn(sigbus_page);
+    atomic_puts("Should have exited, but didn't");
+    return 1;
+  }
+  /* Run the JIT code again after the signal. */
+  fn(&jit_data);
+  atomic_puts("EXIT-SUCCESS");
+  return 0;
 }
