@@ -203,6 +203,11 @@ public:
    * This will be automatically disabled at the next stop().
    */
   bool try_set_hardware_breakpoint(const Registers& regs);
+  /**
+   * Close the hardware breakpoint of try_set_hardware_breakpoint(), which
+   * frees its debug register.
+   */
+  void close_hardware_breakpoint() { fd_hardware_breakpoint.close(); }
   uint64_t bpf_skips() const;
 
   /**

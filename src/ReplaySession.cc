@@ -1354,6 +1354,12 @@ Completion ReplaySession::emulate_async_signal(
       if (is_x86_string_instruction_at(t, ip)) {
         try_hardware_breakpoint = false;
       }
+      if (try_hardware_breakpoint) {
+        // Program |t|'s watchpoints now, as resume_execution() would, so
+        // that the debug registers of watchpoints removed since |t| last ran
+        // are free.
+        t->set_debug_regs(t->vm()->get_hw_watchpoints());
+      }
       if (!try_hardware_breakpoint || !t->hpc->try_set_hardware_breakpoint(regs)) {
         t->vm()->add_breakpoint(ip, BKPT_INTERNAL);
 
@@ -2088,6 +2094,12 @@ Completion ReplaySession::try_one_trace_step(
                                           constraints);
     case TSTEP_PROGRAM_ASYNC_SIGNAL_INTERRUPT: {
       Completion completion = emulate_async_signal(t, constraints, current_step.target.ticks, current_step.target.in_syscallbuf_syscall_hook);
+      if (t->hpc) {
+        // Free the debug register of the hardware breakpoint
+        // emulate_async_signal() may have set, e.g. for the debugger's
+        // watchpoints.
+        t->hpc->close_hardware_breakpoint();
+      }
       if (completion == COMPLETE) {
         remote_code_ptr rseq_new_ip = t->ip();
         bool invalid_rseq_cs;

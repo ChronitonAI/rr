@@ -1681,6 +1681,7 @@ set(TESTS_WITH_PROGRAM
   async_kill_with_threads_main_running
   async_kill_with_threads_thread_running
   async_segv
+  async_signal_jit_threads
   async_signal_syscalls
   async_signal_syscalls2
   async_signal_syscalls_siginfo
