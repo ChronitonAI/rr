@@ -57,7 +57,8 @@ GdbServer::ConnectionFlags::ConnectionFlags()
   : dbg_port(-1),
     keep_listening(false),
     serve_files(false),
-    debugger_params_write_pipe(nullptr) {}
+    debugger_params_write_pipe(nullptr),
+    watchpoint_limit(ReplayTimeline::WATCHPOINT_LIMIT_AUTO) {}
 
 static ExtendedTaskId extended_task_id(Task* t) {
   return ExtendedTaskId(t->thread_group()->tguid(), t->tuid());
@@ -709,16 +710,27 @@ void GdbServer::dispatch_debugger_request(Session& session,
           !(timeline_->has_watchpoint_at_address(replay_task, addr, num_bytes,
                                                  type) &&
             target->vm()->has_watchpoint(addr, num_bytes, type));
-      bool ok = true;
+      ReplayTimeline::WatchRefusal refusal = ReplayTimeline::WATCH_ACCEPTED;
       if (add_to_diversion) {
-        ok = target->vm()->add_watchpoint(addr, num_bytes, type);
+        // Check the limit first, so that a diversion gets the same limit as
+        // replay.
+        refusal = timeline_->check_watchpoint_budget(replay_task, addr,
+                                                     num_bytes, type);
+        if (refusal == ReplayTimeline::WATCH_ACCEPTED &&
+            !target->vm()->add_watchpoint(addr, num_bytes, type)) {
+          refusal = ReplayTimeline::WATCH_KERNEL_REFUSED;
+        }
       }
-      if (ok) {
-        ok = timeline_->add_watchpoint(replay_task, addr, num_bytes, type,
-                                       breakpoint_condition(req));
-        if (!ok && add_to_diversion) {
+      if (refusal == ReplayTimeline::WATCH_ACCEPTED) {
+        refusal = timeline_->add_watchpoint(replay_task, addr, num_bytes,
+                                            type, breakpoint_condition(req));
+        if (refusal != ReplayTimeline::WATCH_ACCEPTED && add_to_diversion) {
           target->vm()->remove_watchpoint(addr, num_bytes, type);
         }
+      }
+      bool ok = refusal == ReplayTimeline::WATCH_ACCEPTED;
+      if (!ok) {
+        print_watch_refusal_hint(replay_task, req, refusal);
       }
       dbg->reply_watchpoint_request(ok);
       return;
@@ -862,6 +874,87 @@ void GdbServer::dispatch_debugger_request(Session& session,
 #endif
     default:
       FATAL() << "Unknown debugger request " << req.type;
+  }
+}
+
+void GdbServer::print_watch_refusal_hint(
+    ReplayTask* t, const GdbRequest& req,
+    ReplayTimeline::WatchRefusal refusal) {
+  WatchType type = watchpoint_type(req.type);
+  const char* what =
+      type == WATCH_EXEC ? "hardware breakpoint" : "hardware watchpoint";
+  DebugRegCapacity capacity = t->debug_reg_capacity();
+  stringstream out;
+  switch (refusal) {
+    case ReplayTimeline::WATCH_OVER_BUDGET: {
+      DebugRegCapacity budget = timeline_->watchpoint_budget(t);
+      if (budget.shared == capacity.shared) {
+        // The debugger says that the CPU's debug registers ran out.
+        return;
+      }
+      ReplaySession& replay = timeline_->current_session();
+      AddressSpace& vm = *t->vm();
+      auto recorded_need = replay.recorded_own_debug_register_need(vm);
+      // In replay, exe_image() is the trace's copy of the executable.
+      out << "rr: " << what << " refused: in this process ("
+          << (recorded_need ? recorded_need->exe : vm.exe_image());
+      if (vm.created_at()) {
+        out << ", since event " << vm.created_at();
+      }
+      out << ") watchpoints and hardware breakpoints can use "
+          << budget.shared << " of the " << capacity.shared
+          << " debug registers; rr ";
+      out << (recorded_need ? "needs" : "may need") << " the "
+          << capacity.shared
+          << "th to replay asynchronous events in writable or shared code";
+      if (recorded_need) {
+        out << " (first at event " << recorded_need->first_need << ")";
+      }
+      out << ".";
+      if (!replay.own_debug_register_needs_recorded()) {
+        out << " This recording does not say whether rr needs one (it was"
+               " made by an older or different rr), so rr keeps one.";
+      }
+      if (type == WATCH_EXEC) {
+        out << " Use a software breakpoint unless the code is written at run"
+               " time.";
+      }
+      out << " 'rr-watchpoint-limit all' lets them use all "
+          << capacity.shared
+          << ", but rr then single-steps to those events, which can be slow.";
+      break;
+    }
+    case ReplayTimeline::WATCH_LARGER_THAN_CPU: {
+      vector<WatchConfig> watch;
+      watch.push_back(WatchConfig(req.watch().addr, req.watch().kind, type));
+      DebugRegCost cost = AddressSpace::debug_reg_cost(watch);
+      out << "rr: " << what << " refused: watching " << req.watch().kind
+          << " bytes at " << remote_ptr<void>(req.watch().addr)
+          << " needs ";
+      if (capacity.shared) {
+        out << cost.exec + cost.data << " debug registers; the CPU has "
+            << capacity.shared;
+      } else if (type == WATCH_EXEC) {
+        out << cost.exec << " breakpoint registers; the CPU has "
+            << capacity.exec;
+      } else {
+        out << cost.data << " watchpoint registers; the CPU has "
+            << capacity.data;
+      }
+      out << ". Watch smaller parts.";
+      break;
+    }
+    case ReplayTimeline::WATCH_KERNEL_REFUSED:
+      out << "rr: the kernel refused the debug registers for this " << what
+          << " (it may be outside user memory, or another perf user may hold"
+             " the debug registers).";
+      break;
+    case ReplayTimeline::WATCH_ACCEPTED:
+      return;
+  }
+  if (watch_refusal_hints.insert(make_pair(refusal, type == WATCH_EXEC))
+          .second) {
+    fprintf(stderr, "%s\n", out.str().c_str());
   }
 }
 
@@ -1904,6 +1997,7 @@ void GdbServer::serve_replay(std::shared_ptr<ReplaySession> session,
 
   do {
     LOG(debug) << "initializing debugger connection";
+    timeline.set_watchpoint_limit(flags.watchpoint_limit);
     auto connection = GdbServerConnection::await_connection(t, listen_socket.fd,
       debugger_type, GdbServerConnection::Features(),
       &timeline.current_session().trace_reader());

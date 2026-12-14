@@ -5,6 +5,7 @@
 
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -57,6 +58,8 @@ public:
     // Name of the debugger to suggest. Only used if debugger_params_write_pipe
     // is null.
     std::string debugger_name;
+    // The watchpoint limit each debugger connection starts with.
+    ReplayTimeline::WatchpointLimit watchpoint_limit;
 
     ConnectionFlags();
   };
@@ -114,6 +117,12 @@ private:
    */
   void dispatch_debugger_request(Session& session, const GdbRequest& req,
                                  ReportState state);
+  /**
+   * Tell the user why the timeline refused the watchpoint or hardware
+   * breakpoint that |req| sets in |t|, once per kind of refusal.
+   */
+  void print_watch_refusal_hint(ReplayTask* t, const GdbRequest& req,
+                                ReplayTimeline::WatchRefusal refusal);
   void activate_debugger();
   void restart_session(const GdbRequest& req);
   GdbRequest process_debugger_requests(ReportState state = REPORT_NORMAL);
@@ -262,6 +271,9 @@ private:
   // Exactly one of the following two pointers is null.
   ReplayTimeline* timeline_;
   Session* emergency_debug_session;
+  // The refusals, and whether they were of hardware breakpoints, that
+  // print_watch_refusal_hint() has explained.
+  std::set<std::pair<ReplayTimeline::WatchRefusal, bool>> watch_refusal_hints;
 
   struct Checkpoint {
     enum Explicit { EXPLICIT, NOT_EXPLICIT };

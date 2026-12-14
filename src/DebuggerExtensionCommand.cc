@@ -257,19 +257,25 @@ static string describe_watchpoint_limit(ReplayTimeline& timeline,
   bool need = session.needs_own_debug_register(vm);
   bool recorded = session.own_debug_register_needs_recorded();
   string first_need;
-  if (need && recorded && vm.created_at()) {
-    auto& needs = session.trace_reader().own_breakpoint_address_spaces();
-    auto it = needs.find(vm.created_at());
-    if (it != needs.end()) {
-      first_need = " (first at event " + to_string(it->second.first_need) + ")";
-    }
+  auto recorded_need = session.recorded_own_debug_register_need(vm);
+  if (recorded_need) {
+    first_need =
+        " (first at event " + to_string(recorded_need->first_need) + ")";
   }
 
+  bool all = timeline.watchpoint_limit() == ReplayTimeline::WATCHPOINT_LIMIT_ALL;
+
   stringstream out;
-  out << "Watchpoint limit: auto. ";
+  out << "Watchpoint limit: " << (all ? "all" : "auto") << ". ";
   if (capacity.shared) {
     out << "Watchpoints and hardware breakpoints in this process can use ";
-    if (budget.shared < capacity.shared) {
+    if (all && need) {
+      out << "all " << capacity.shared << " debug registers; when they do, rr "
+          << (first_need.empty() ? "may single-step" : "single-steps")
+          << " to asynchronous events in writable or shared code in this "
+             "process"
+          << first_need << ".";
+    } else if (budget.shared < capacity.shared) {
       out << budget.shared << " of the " << capacity.shared
           << " debug registers; rr "
           << (first_need.empty() ? "may need" : "needs") << " the "
@@ -309,23 +315,49 @@ static string invoke_watchpoint_limit(GdbServer& gdb_server, Task* t,
   if (!timeline) {
     return string("Command requires a full debugging session.");
   }
-  if (!args.empty()) {
-    return string("Usage: rr-watchpoint-limit");
+  string note;
+  if (args.size() == 1 && args[0] == "auto") {
+    // The debugger may keep watchpoints set while stopped (LLDB does).
+    ReplayTimeline::WatchpointLimitConflict conflict;
+    if (!timeline->watchpoints_fit_limit(
+            t, ReplayTimeline::WATCHPOINT_LIMIT_AUTO, &conflict)) {
+      stringstream out;
+      out << "The watchpoints and hardware breakpoints that are set ("
+          << conflict.watchpoints << ") need "
+          << conflict.cost.exec + conflict.cost.data
+          << " debug registers, but auto lets them use "
+          << conflict.budget.shared
+          << ". Delete some before setting the limit to auto.";
+      return out.str();
+    }
+    timeline->set_watchpoint_limit(ReplayTimeline::WATCHPOINT_LIMIT_AUTO);
+  } else if (args.size() == 1 && args[0] == "all") {
+    if (timeline->watchpoint_limit() != ReplayTimeline::WATCHPOINT_LIMIT_ALL) {
+      timeline->set_watchpoint_limit(ReplayTimeline::WATCHPOINT_LIMIT_ALL);
+      note = "\nWatchpoints refused earlier are not retried by LLDB; set "
+             "them again.";
+    }
+  } else if (!args.empty()) {
+    return string("Usage: rr-watchpoint-limit [auto|all]");
   }
   // In a diversion, describe the replay's address space.
   AddressSpace* vm =
       timeline->current_session().find_address_space(t->vm()->uid());
   if (!vm) {
-    return string("This process is not part of the recording.");
+    return string("This process is not part of the recording.") + note;
   }
-  return describe_watchpoint_limit(*timeline, *vm);
+  return describe_watchpoint_limit(*timeline, *vm) + note;
 }
 static SimpleDebuggerExtensionCommand watchpoint_limit(
   "rr-watchpoint-limit",
-  "Show how many debug registers watchpoints may use.\n"
+  "Show or set how many debug registers watchpoints may use.\n"
   "Watchpoints and hardware breakpoints use the CPU's debug registers.\n"
   "rr needs one of them to replay asynchronous events in code that\n"
-  "the program writes or shares, such as JIT code.",
+  "the program writes or shares, such as JIT code.\n"
+  "auto (default): the registers rr does not need itself in this process;\n"
+  "more are refused.\n"
+  "all: every register; rr then single-steps to its own targets in JIT\n"
+  "code, which can be slow.",
   invoke_watchpoint_limit);
 
 void DebuggerExtensionCommand::init_auto_args() {

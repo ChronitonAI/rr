@@ -1,0 +1,11 @@
+source `dirname $0`/util.sh
+
+record async_signal_jit_fork$bitness
+CHILD_PID=$(grep '^child ' record.out | awk '{print $2}')
+debug_gdb_only $TESTNAME_NO_BITNESS
+
+if [[ "$test_passed" == "y" && "$test_skipped" != "y" ]]; then
+    # The child needs a debug register for rr's breakpoint.
+    export WATCHPOINT_LIMIT_NEED=1
+    debug_gdb_only watchpoint_limit_jit "-f $CHILD_PID"
+fi

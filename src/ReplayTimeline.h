@@ -139,9 +139,26 @@ public:
   // You can't remove a breakpoint with a specific condition, so don't
   // place multiple breakpoints with conditions on the same location.
   void remove_breakpoint(ReplayTask* t, remote_code_ptr addr);
-  bool add_watchpoint(ReplayTask* t, remote_ptr<void> addr, size_t num_bytes,
-                      WatchType type,
-                      std::unique_ptr<BreakpointCondition> condition = nullptr);
+  enum WatchRefusal {
+    WATCH_ACCEPTED,
+    // The address space's watchpoints and hardware breakpoints would need
+    // more debug registers than watchpoint_budget() allows.
+    WATCH_OVER_BUDGET,
+    // The watchpoint alone needs more debug registers than the CPU has.
+    WATCH_LARGER_THAN_CPU,
+    // The kernel refused the debug registers.
+    WATCH_KERNEL_REFUSED,
+  };
+  WatchRefusal add_watchpoint(
+      ReplayTask* t, remote_ptr<void> addr, size_t num_bytes, WatchType type,
+      std::unique_ptr<BreakpointCondition> condition = nullptr);
+  /**
+   * WATCH_ACCEPTED if the debug registers the watchpoint limit allows suffice
+   * for this watchpoint and the timeline's others in |t|'s address space,
+   * otherwise why not. Doesn't ask the kernel.
+   */
+  WatchRefusal check_watchpoint_budget(ReplayTask* t, remote_ptr<void> addr,
+                                       size_t num_bytes, WatchType type);
   // You can't remove a watchpoint with a specific condition, so don't
   // place multiple breakpoints with conditions on the same location.
   void remove_watchpoint(ReplayTask* t, remote_ptr<void> addr, size_t num_bytes,
@@ -150,11 +167,40 @@ public:
   bool has_breakpoint_at_address(ReplayTask* t, remote_code_ptr addr);
   bool has_watchpoint_at_address(ReplayTask* t, remote_ptr<void> addr,
                                  size_t num_bytes, WatchType type);
+  enum WatchpointLimit {
+    // Watchpoints can use the debug registers that replay doesn't need for
+    // its own breakpoint.
+    WATCHPOINT_LIMIT_AUTO,
+    // Watchpoints can use every debug register. Replay single-steps to its
+    // own targets when none is free.
+    WATCHPOINT_LIMIT_ALL,
+  };
+  WatchpointLimit watchpoint_limit() const { return watchpoint_limit_; }
+  void set_watchpoint_limit(WatchpointLimit limit);
+  struct WatchpointLimitConflict {
+    // The number of watchpoints and hardware breakpoints set in an address
+    // space.
+    size_t watchpoints;
+    // The debug registers they need.
+    DebugRegCost cost;
+    // The debug registers the limit lets them use.
+    DebugRegCapacity budget;
+  };
+  /**
+   * Whether the watchpoints and hardware breakpoints set in each address
+   * space fit in the debug registers that |limit| lets them use. If not,
+   * describe an address space where they don't in |conflict|. |t| can be
+   * any task.
+   */
+  bool watchpoints_fit_limit(Task* t, WatchpointLimit limit,
+                             WatchpointLimitConflict* conflict);
   /**
    * The debug registers that watchpoints and hardware breakpoints in |t|'s
    * address space can use.
    */
-  DebugRegCapacity watchpoint_budget(ReplayTask* t);
+  DebugRegCapacity watchpoint_budget(ReplayTask* t) {
+    return watchpoint_budget(t, t->vm().get(), watchpoint_limit_);
+  }
 
   /**
    * Ensure that reverse execution never proceeds into an event before
@@ -391,6 +437,20 @@ private:
   void apply_breakpoints_internal();
   void unapply_breakpoints_internal();
 
+  /**
+   * The debug registers that watchpoints and hardware breakpoints in |vm|
+   * can use with |limit|, or the fewest an address space of |t|'s
+   * architecture can use if |vm| is null.
+   */
+  DebugRegCapacity watchpoint_budget(Task* t, const AddressSpace* vm,
+                                     WatchpointLimit limit);
+  /**
+   * If a task in the current session has more debug registers reserved than
+   * the watchpoint limit allows, replace the session with a clone, whose
+   * tasks have none reserved yet.
+   */
+  void replace_tasks_over_watchpoint_budget();
+
   static MarkKey session_mark_key(ReplaySession& session) {
     ReplayTask* t = session.current_task();
     return MarkKey(session.trace_reader().time(), t ? t->tick_count() : 0,
@@ -521,6 +581,10 @@ private:
                       std::unique_ptr<BreakpointCondition>>>
       watchpoints;
   bool breakpoints_applied;
+  WatchpointLimit watchpoint_limit_;
+  // Whether tasks may have more debug registers reserved than
+  // watchpoint_limit_ allows, because the limit was lowered.
+  bool check_debug_reg_high_water_;
 
   FrameTime reverse_execution_barrier_event_;
 

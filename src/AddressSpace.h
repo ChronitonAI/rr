@@ -306,6 +306,18 @@ struct DebugRegCapacity {
 };
 
 /**
+ * Whether watchpoints that need the debug registers |cost| can use
+ * |capacity|.
+ */
+inline bool debug_regs_fit(const DebugRegCost& cost,
+                           const DebugRegCapacity& capacity) {
+  if (capacity.shared) {
+    return cost.exec + cost.data <= capacity.shared;
+  }
+  return cost.exec <= capacity.exec && cost.data <= capacity.data;
+}
+
+/**
  * Models the address space for a set of tasks.  This includes the set
  * of mapped pages, and the resources those mappings refer to.
  */

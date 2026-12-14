@@ -80,6 +80,8 @@ bool ReplayTimeline::less_than(const Mark& m1, const Mark& m2) {
 ReplayTimeline::ReplayTimeline(std::shared_ptr<ReplaySession> session)
     : current(std::move(session)),
       breakpoints_applied(false),
+      watchpoint_limit_(WATCHPOINT_LIMIT_AUTO),
+      check_debug_reg_high_water_(false),
       reverse_execution_barrier_event_(0) {
   current->set_visible_execution(false);
 }
@@ -707,23 +709,49 @@ bool ReplayTimeline::has_breakpoint_at_address(ReplayTask* t,
          get<1>(*it) == addr;
 }
 
-bool ReplayTimeline::add_watchpoint(ReplayTask* t, remote_ptr<void> addr,
-                                    size_t num_bytes, WatchType type,
-                                    unique_ptr<BreakpointCondition> condition) {
+ReplayTimeline::WatchRefusal ReplayTimeline::add_watchpoint(
+    ReplayTask* t, remote_ptr<void> addr, size_t num_bytes, WatchType type,
+    unique_ptr<BreakpointCondition> condition) {
   if (has_watchpoint_at_address(t, addr, num_bytes, type)) {
     remove_watchpoint(t, addr, num_bytes, type);
+  }
+  // Check the budget before programming any debug register, since the kernel
+  // keeps a debug register reserved for the task after we stop using it.
+  WatchRefusal refusal = check_watchpoint_budget(t, addr, num_bytes, type);
+  if (refusal != WATCH_ACCEPTED) {
+    return refusal;
   }
   // Apply breakpoints now; we need to actually try adding this breakpoint
   // to see if it works.
   apply_breakpoints_and_watchpoints();
   if (!t->vm()->add_watchpoint(addr, num_bytes, type)) {
-    return false;
+    return WATCH_KERNEL_REFUSED;
   }
   watchpoints.insert(
       make_tuple(t->vm()->uid(), addr, num_bytes, type, std::move(condition)));
   no_watchpoints_hit_interval_start = no_watchpoints_hit_interval_end =
       Mark();
-  return true;
+  return WATCH_ACCEPTED;
+}
+
+ReplayTimeline::WatchRefusal ReplayTimeline::check_watchpoint_budget(
+    ReplayTask* t, remote_ptr<void> addr, size_t num_bytes, WatchType type) {
+  vector<WatchConfig> watches;
+  watches.push_back(WatchConfig(addr, num_bytes, type));
+  if (!debug_regs_fit(AddressSpace::debug_reg_cost(watches),
+                      t->debug_reg_capacity())) {
+    return WATCH_LARGER_THAN_CPU;
+  }
+  for (auto& wp : watchpoints) {
+    if (get<0>(wp) == t->vm()->uid()) {
+      watches.push_back(WatchConfig(get<1>(wp), get<2>(wp), get<3>(wp)));
+    }
+  }
+  if (!debug_regs_fit(AddressSpace::debug_reg_cost(watches),
+                      watchpoint_budget(t))) {
+    return WATCH_OVER_BUDGET;
+  }
+  return WATCH_ACCEPTED;
 }
 
 void ReplayTimeline::remove_watchpoint(ReplayTask* t, remote_ptr<void> addr,
@@ -747,16 +775,85 @@ bool ReplayTimeline::has_watchpoint_at_address(ReplayTask* t,
          get<1>(*it) == addr && get<2>(*it) == num_bytes && get<3>(*it) == type;
 }
 
-DebugRegCapacity ReplayTimeline::watchpoint_budget(ReplayTask* t) {
+DebugRegCapacity ReplayTimeline::watchpoint_budget(Task* t,
+                                                   const AddressSpace* vm,
+                                                   WatchpointLimit limit) {
   DebugRegCapacity budget = t->debug_reg_capacity();
   // Replay's breakpoint at an asynchronous event can need a debug register
-  // (see ReplaySession::emulate_async_signal()). On x86 one stays free for it.
-  // On aarch64, Task::set_debug_regs() writes every breakpoint register and
-  // the kernel then keeps them all for ptrace, so none would stay free.
-  if (budget.shared > 0 && current->needs_own_debug_register(*t->vm())) {
+  // (see ReplaySession::emulate_async_signal()). With WATCHPOINT_LIMIT_AUTO,
+  // one stays free for it on x86. On aarch64, Task::set_debug_regs() writes
+  // every breakpoint register and the kernel then keeps them all for ptrace,
+  // so none would stay free.
+  if (limit == WATCHPOINT_LIMIT_AUTO && budget.shared > 0 &&
+      (!vm || current->needs_own_debug_register(*vm))) {
     --budget.shared;
   }
   return budget;
+}
+
+void ReplayTimeline::set_watchpoint_limit(WatchpointLimit limit) {
+  if (limit == WATCHPOINT_LIMIT_AUTO && watchpoint_limit_ != limit) {
+    check_debug_reg_high_water_ = true;
+  }
+  watchpoint_limit_ = limit;
+}
+
+bool ReplayTimeline::watchpoints_fit_limit(Task* t, WatchpointLimit limit,
+                                           WatchpointLimitConflict* conflict) {
+  map<AddressSpaceUid, vector<WatchConfig>> watches;
+  for (auto& wp : watchpoints) {
+    watches[get<0>(wp)].push_back(
+        WatchConfig(get<1>(wp), get<2>(wp), get<3>(wp)));
+  }
+  for (auto& kv : watches) {
+    // Watchpoints of an address space that doesn't exist here are programmed
+    // when it does, so they get the smallest budget.
+    AddressSpace* vm = current->find_address_space(kv.first);
+    DebugRegCost cost = AddressSpace::debug_reg_cost(kv.second);
+    DebugRegCapacity budget = watchpoint_budget(t, vm, limit);
+    if (!debug_regs_fit(cost, budget)) {
+      conflict->watchpoints = kv.second.size();
+      conflict->cost = cost;
+      conflict->budget = budget;
+      return false;
+    }
+  }
+  return true;
+}
+
+void ReplayTimeline::replace_tasks_over_watchpoint_budget() {
+  if (!check_debug_reg_high_water_) {
+    return;
+  }
+  // The timeline clones sessions only after unapplying watchpoints, so only
+  // |current|'s tasks can have debug registers reserved.
+  bool over_budget = false;
+  for (auto& kv : current->tasks()) {
+    Task* t = kv.second;
+    int high_water = t->ptrace_debug_reg_high_water();
+    if (high_water >
+        watchpoint_budget(t, t->vm().get(), watchpoint_limit_).shared) {
+      over_budget = true;
+      break;
+    }
+  }
+  if (over_budget) {
+    if (!current->can_clone()) {
+      static bool warned = false;
+      if (!warned) {
+        warned = true;
+        LOG(warn) << "Can't replace tasks that keep more debug registers "
+                     "than the watchpoint limit allows here; until rr can, "
+                     "it may single-step to asynchronous events";
+      }
+      return;
+    }
+    LOG(debug) << "Replacing tasks that keep more debug registers than the "
+                  "watchpoint limit allows";
+    unapply_breakpoints_and_watchpoints();
+    current = current->clone();
+  }
+  check_debug_reg_high_water_ = false;
 }
 
 void ReplayTimeline::remove_breakpoints_and_watchpoints() {
@@ -1497,6 +1594,7 @@ ReplayResult ReplayTimeline::replay_step_forward(RunCommand command) {
   DEBUG_ASSERT(command != RUN_SINGLESTEP_FAST_FORWARD);
 
   ReplayResult result;
+  replace_tasks_over_watchpoint_budget();
   apply_breakpoints_and_watchpoints();
   ProtoMark before = proto_mark();
   current->set_visible_execution(true);

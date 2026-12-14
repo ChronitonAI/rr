@@ -669,6 +669,17 @@ public:
    */
   DebugRegCapacity debug_reg_capacity();
 
+  /**
+   * At least the number of x86 debug registers the kernel has reserved for
+   * this task's ptrace breakpoints: one more than the highest of debug
+   * registers 0-3 whose address was set, or that DR7 enabled, since the task
+   * started or last exec'd. The kernel keeps a debug register reserved when
+   * it's disabled.
+   */
+  size_t ptrace_debug_reg_high_water() const {
+    return ptrace_debug_reg_high_water_;
+  }
+
   bool set_aarch64_debug_regs(int which, ARM64Arch::user_hwdebug_state *regs, size_t nregs);
   bool get_aarch64_debug_regs(int which, ARM64Arch::user_hwdebug_state *regs);
 
@@ -1371,6 +1382,7 @@ protected:
   remote_code_ptr address_of_last_execution_resume;
   // Current hardware watchpoint state as programmed into debug registers
   HardwareWatchpoints current_hardware_watchpoints;
+  size_t ptrace_debug_reg_high_water_;
   ResumeRequest how_last_execution_resumed;
   // In certain circumstances, due to hardware bugs, we need to fudge the
   // cx register. If so, we record the original value here. See comments in

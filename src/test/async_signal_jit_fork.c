@@ -23,15 +23,24 @@ static const char code[] = {
 #endif
 
 static void* code_page;
+static sigjmp_buf after_sigbus;
+
+static void __attribute__((noinline)) before_jit(void) {
+  __asm__ __volatile__("" ::: "memory");
+}
 
 static void __attribute__((noinline)) before_fork(void) {
+  __asm__ __volatile__("" ::: "memory");
+}
+
+static void __attribute__((noinline)) after_child(void) {
   __asm__ __volatile__("" ::: "memory");
 }
 
 static void on_bus(int sig, __attribute__((unused)) siginfo_t* si,
     __attribute__((unused)) void* ctx) {
   if (sig == SIGBUS && memcmp(code, code_page, sizeof(code)) == 0) {
-    _exit(0);
+    siglongjmp(after_sigbus, 1);
   } else {
     const char msg[] = "replay saw invalid instruction\n";
     write(STDERR_FILENO, msg, sizeof(msg) - 1);
@@ -40,8 +49,9 @@ static void on_bus(int sig, __attribute__((unused)) siginfo_t* si,
 }
 
 /* The parent maps the JIT page but never runs JIT code. Its forked child
- * takes async_signal_jit's SIGBUS in the JIT code. */
-int main(void) {
+ * takes async_signal_jit's SIGBUS in the JIT code twice, or, with an
+ * argument, execs that program. */
+int main(int argc, char* argv[]) {
   code_page = mmap(NULL, sizeof(code), PROT_READ | PROT_WRITE | PROT_EXEC,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   test_assert(code_page != MAP_FAILED);
@@ -63,19 +73,32 @@ int main(void) {
   pid_t child = fork();
   test_assert(child >= 0);
   if (!child) {
-    /* Patch the JIT page after the fork, then execute it. */
-    memcpy(code_page, code, sizeof(code));
-    __builtin___clear_cache((char*)code_page,
-                            (char*)(code_page + sizeof(code)));
+    if (argc > 1) {
+      execl(argv[1], argv[1], NULL);
+      test_assert("Not reached; execl() failed." && 0);
+    }
     jit_fn fn = (jit_fn)code_page;
-    fn(sigbus_page);
-    atomic_puts("JIT code returned without a SIGBUS");
-    return 1;
+    /* Take the SIGBUS in the JIT code twice. Each time, patch the JIT page
+     * after the last syscall (sigsetjmp's), then execute it. */
+    for (volatile int i = 0; i < 2; ++i) {
+      if (!sigsetjmp(after_sigbus, 1)) {
+        memcpy(code_page, code, sizeof(code));
+        __builtin___clear_cache((char*)code_page,
+                                (char*)(code_page + sizeof(code)));
+        before_jit();
+        fn(sigbus_page);
+        atomic_puts("JIT code returned without a SIGBUS");
+        return 1;
+      }
+    }
+    return 0;
   }
+  atomic_printf("child %d\n", child);
 
   int status;
   test_assert(waitpid(child, &status, 0) == child);
   test_assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  after_child();
   atomic_puts("EXIT-SUCCESS");
   return 0;
 }

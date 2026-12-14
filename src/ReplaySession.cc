@@ -1136,6 +1136,16 @@ bool ReplaySession::needs_own_debug_register(const AddressSpace& vm) const {
          trace_in.own_breakpoint_address_spaces().count(vm.created_at()) > 0;
 }
 
+const TraceOwnBreakpointAddressSpace*
+ReplaySession::recorded_own_debug_register_need(const AddressSpace& vm) const {
+  if (!own_debug_register_needs_recorded() || !vm.created_at()) {
+    return nullptr;
+  }
+  auto& needs = trace_in.own_breakpoint_address_spaces();
+  auto it = needs.find(vm.created_at());
+  return it == needs.end() ? nullptr : &it->second;
+}
+
 /**
  * Called when the breakpoint on the current event's target ip needs a debug
  * register in |t|. Check that the recording predicted that.

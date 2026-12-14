@@ -1,0 +1,8 @@
+source `dirname $0`/util.sh
+
+# async_signal_jit_shared writes its JIT code through one shared mapping and
+# runs it through another, so rr needs a debug register for its breakpoint at
+# the SIGBUSes there.
+record async_signal_jit_shared$bitness
+export WATCHPOINT_LIMIT_NEED=1
+debug_gdb_only watchpoint_limit_jit

@@ -1101,6 +1101,8 @@ set(BASIC_TESTS
   async_segv_ignored
   async_signal_jit
   async_signal_jit_fork
+  async_signal_jit_shared
+  async_signal_jit_wx
   at_threadexit
   bad_ip
   x86/bad_ip2
@@ -2039,7 +2041,16 @@ set(TESTS_WITHOUT_PROGRAM
   vsyscall_singlestep
   watch_code
   watchpoint_cond
+  watchpoint_limit_all
+  watchpoint_limit_call
+  watchpoint_limit_call_start
+  watchpoint_limit_exec
+  watchpoint_limit_fork
+  watchpoint_limit_jit
+  watchpoint_limit_mixed
   watchpoint_limit_query
+  watchpoint_limit_shared
+  watchpoint_limit_wx
   watchpoint_step
   watchpoint_unaligned2
   when

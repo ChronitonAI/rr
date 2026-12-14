@@ -85,7 +85,16 @@ ReplayCommand ReplayCommand::singleton(
     "  --serve-files              Serve all files from the trace rather than\n"
     "                             assuming they exist on disk. Debugging will\n"
     "                             be slower, but be able to tolerate missing files\n"
-    "  --tty <file>               Redirect tracee replay output to <file>\n");
+    "  --tty <file>               Redirect tracee replay output to <file>\n"
+    "  --watchpoint-limit=auto|all\n"
+    "                             how many debug registers the debugger's\n"
+    "                             watchpoints and hardware breakpoints can\n"
+    "                             use. 'auto' (the default) keeps one free in\n"
+    "                             processes where rr needs it to replay\n"
+    "                             asynchronous events. 'all' uses every one;\n"
+    "                             rr then single-steps to those events, which\n"
+    "                             can be slow. See the rr-watchpoint-limit\n"
+    "                             debugger command.\n");
 
 struct ReplayFlags {
   // Start a debug server for the task scheduled at the first
@@ -152,6 +161,9 @@ struct ReplayFlags {
 
   FrameTime intel_pt_start_checking_event;
 
+  // The watchpoint limit that debugger connections start with.
+  ReplayTimeline::WatchpointLimit watchpoint_limit;
+
   ReplayFlags()
       : goto_event(0),
         singlestep_to_event(0),
@@ -168,7 +180,8 @@ struct ReplayFlags {
         retry_transient_errors(false),
         dump_interval(0),
         serve_files(false),
-        intel_pt_start_checking_event(-1) {}
+        intel_pt_start_checking_event(-1),
+        watchpoint_limit(ReplayTimeline::WATCHPOINT_LIMIT_AUTO) {}
 };
 
 static bool parse_replay_arg(vector<string>& args, ReplayFlags& flags) {
@@ -201,6 +214,7 @@ static bool parse_replay_arg(vector<string>& args, ReplayFlags& flags) {
     { 6, "retry-transient-errors", NO_PARAMETER },
     { 7, "remix", NO_PARAMETER },
     { 8, "bind-to-cpu", HAS_PARAMETER },
+    { 9, "watchpoint-limit", HAS_PARAMETER },
   };
   ParsedOption opt;
   if (!Command::parse_option(args, options, &opt)) {
@@ -319,6 +333,19 @@ static bool parse_replay_arg(vector<string>& args, ReplayFlags& flags) {
           return false;
         }
         flags.bind_cpu = BindCPU(opt.int_value);
+      }
+      break;
+    case 9:
+      if (opt.value == "auto") {
+        flags.watchpoint_limit = ReplayTimeline::WATCHPOINT_LIMIT_AUTO;
+      } else if (opt.value == "all") {
+        flags.watchpoint_limit = ReplayTimeline::WATCHPOINT_LIMIT_ALL;
+      } else {
+        fprintf(stderr,
+                "Value %s for parameter %s was not valid (allowed values: "
+                "auto, all)\n",
+                opt.value.c_str(), opt.arg.c_str());
+        return false;
       }
       break;
     default:
@@ -563,6 +590,7 @@ static int replay(const string& trace_dir, const ReplayFlags& flags) {
       conn_flags.debugger_name = flags.gdb_binary_file_path;
       conn_flags.keep_listening = flags.keep_listening;
       conn_flags.serve_files = flags.serve_files;
+      conn_flags.watchpoint_limit = flags.watchpoint_limit;
       // For now, assume the remote target is GDB-compatible. At some point
       // we could add a flag to control this.
       GdbServer::serve_replay(session, target, &stop_replaying_to_target,
@@ -594,6 +622,7 @@ static int replay(const string& trace_dir, const ReplayFlags& flags) {
       conn_flags.dbg_host = flags.dbg_host;
       conn_flags.debugger_params_write_pipe = &debugger_params_write_pipe;
       conn_flags.serve_files = flags.serve_files;
+      conn_flags.watchpoint_limit = flags.watchpoint_limit;
       if (target.event == -1 && target.pid == 0) {
         // If `replay -e` is specified without a pid, go to the exit
         // of the first process (rather than the first exit of a process).

@@ -1,0 +1,9 @@
+source `dirname $0`/util.sh
+
+# async_signal_jit_fork's child execs async_signal_jit, which needs a debug
+# register for rr's breakpoint. Debug it from its exec.
+save_exe async_signal_jit$bitness
+record async_signal_jit_fork$bitness "./async_signal_jit$bitness-$nonce"
+CHILD_PID=$(grep '^child ' record.out | awk '{print $2}')
+export WATCHPOINT_LIMIT_NEED=1
+debug_gdb_only watchpoint_limit_jit "-p $CHILD_PID"

@@ -13,7 +13,7 @@ __all__ = [ 'expect_rr', 'expect_list', 'expect_debugger',
             'expect_expression', 'expect_threads',
             'send_custom_command', 'stepi', 'watchpoint_at_address_fail',
             'send_lldb', 'send_debugger', 'debugger_type', 'skipped',
-            'watchpoint_limit' ]
+            'watchpoint_limit', 'address_of' ]
 
 # Don't use python timeout. Use test-monitor timeout instead.
 TIMEOUT_SEC = 10000
@@ -96,7 +96,9 @@ def watchpoint_at_address(address, size):
     expect_debugger(r'atchpoint (\d+)')
     return int(last_match().group(1))
 
-def watchpoint_at_address_fail(address, size):
+# If |rr_message| is given, rr must print it before the debugger reports
+# the failure.
+def watchpoint_at_address_fail(address, size, rr_message=None):
     send_debugger(f'watch -l *({size_to_type[size]}*)({address})',
                   f'watchpoint set expression -s {size} -- ({address})')
     if debugger_type == 'GDB':
@@ -104,9 +106,13 @@ def watchpoint_at_address_fail(address, size):
         wp = int(last_match().group(1))
         # Force watchpoint allocation
         send_gdb('stepi')
+        if rr_message:
+            expect_rr(rr_message)
         expect_debugger(r'not insert hardware watchpoint')
         send_gdb(f'delete {wp}')
     else:
+        if rr_message:
+            expect_rr(rr_message)
         expect_debugger(r'creation failed')
 
 # Runs 'rr-watchpoint-limit |arg|' and expects the limit |limit|. Returns
@@ -120,6 +126,12 @@ def watchpoint_limit(arg='', limit='auto'):
                r'asynchronous-event targets (\d+) times? because no debug '
                r'register was free\.')
     return (description, int(last_match().group(1)))
+
+# Returns the value of |expression| in the debuggee as an address.
+def address_of(expression):
+    send_gdb('p/x (unsigned long)(%s)' % expression)
+    expect_gdb(r'= (0x[0-9a-f]+)')
+    return int(last_match().group(1), 16)
 
 def delete_watchpoint(watchpoint):
     send_debugger(f'delete {watchpoint}', f'watchpoint delete {watchpoint}')

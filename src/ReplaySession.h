@@ -433,6 +433,12 @@ public:
     return trace_in.own_breakpoint_predicate_version() ==
            OWN_BREAKPOINT_PREDICATE_VERSION;
   }
+  /**
+   * The trace's record that replaying |vm| needs a debug register for rr's
+   * own breakpoint, or null if the trace doesn't say so.
+   */
+  const TraceOwnBreakpointAddressSpace* recorded_own_debug_register_need(
+      const AddressSpace& vm) const;
 
   /**
    * The number of asynchronous events whose target rr single-stepped to

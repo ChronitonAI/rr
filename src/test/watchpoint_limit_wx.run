@@ -1,0 +1,8 @@
+source `dirname $0`/util.sh
+
+# async_signal_jit_wx makes its JIT code read-only before running it, so rr's
+# breakpoint at the SIGBUSes there needs no debug register. The syscallbuf
+# and no-syscallbuf variants record the mprotect differently.
+record async_signal_jit_wx$bitness
+export WATCHPOINT_LIMIT_NEED=0
+debug_gdb_only watchpoint_limit_jit

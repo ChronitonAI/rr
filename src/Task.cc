@@ -92,6 +92,7 @@ Task::Task(Session& session, pid_t _tid, pid_t _rec_tid, uint32_t serial,
       serial(serial),
       ticks(0),
       registers(a),
+      ptrace_debug_reg_high_water_(0),
       how_last_execution_resumed(RESUME_CONT),
       last_resume_orig_cx(0),
       did_set_breakpoint_after_cpuid(false),
@@ -1183,6 +1184,8 @@ void Task::post_exec(const string& exe_file) {
 
   thread_areas_.clear();
   memset(&thread_locals, 0, sizeof(thread_locals));
+  // exec releases the ptrace breakpoint slots.
+  ptrace_debug_reg_high_water_ = 0;
 
   as = session().create_vm(this, exe_file, as->uid().exec_count() + 1);
   // It's barely-documented, but Linux unshares the fd table on exec
@@ -1346,6 +1349,20 @@ uintptr_t Task::get_debug_reg(size_t regno) {
 }
 
 bool Task::set_x86_debug_reg(size_t regno, uintptr_t value) {
+  // The kernel reserves a breakpoint slot when the address of debug register
+  // 0-3 is set, or when DR7 enables it (bits 2*i and 2*i+1). Count it even if
+  // the write fails, since the kernel may have reserved slots before failing.
+  if (regno < NUM_X86_WATCHPOINTS) {
+    ptrace_debug_reg_high_water_ =
+        max(ptrace_debug_reg_high_water_, regno + 1);
+  } else if (regno == 7) {
+    for (size_t i = 0; i < NUM_X86_WATCHPOINTS; ++i) {
+      if ((value >> (2 * i)) & 3) {
+        ptrace_debug_reg_high_water_ =
+            max(ptrace_debug_reg_high_water_, i + 1);
+      }
+    }
+  }
   errno = 0;
   fallible_ptrace(PTRACE_POKEUSER, dr_user_word_offset(regno), (void*)value);
   return errno == ESRCH || errno == 0;

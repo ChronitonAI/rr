@@ -1,0 +1,7 @@
+source `dirname $0`/util.sh
+
+# rr needs a debug register for its breakpoint at async_signal_jit's SIGBUSes
+# in writable JIT code.
+record async_signal_jit$bitness
+export WATCHPOINT_LIMIT_NEED=1
+debug_gdb_only watchpoint_limit_jit
