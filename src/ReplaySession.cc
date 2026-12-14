@@ -1290,6 +1290,9 @@ Completion ReplaySession::emulate_async_signal(
             t->vm()->remove_breakpoint(in_syscallbuf_syscall_hook, BKPT_INTERNAL);
           }
         }
+        // Free the hardware breakpoint's debug register, e.g. for the
+        // debugger's watchpoints.
+        t->hpc->close_hardware_breakpoint();
         return INCOMPLETE;
       }
 
@@ -1359,6 +1362,7 @@ Completion ReplaySession::emulate_async_signal(
 
     if (at_target) {
       /* Case (2) above: done. */
+      t->hpc->close_hardware_breakpoint();
       return COMPLETE;
     }
 

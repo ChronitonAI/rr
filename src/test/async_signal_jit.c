@@ -26,12 +26,16 @@ static const char code[] = {
 #endif
 
 static void* code_page;
+static sigjmp_buf after_sigbus;
+
+static void __attribute__((noinline)) before_jit(void) {
+  __asm__ __volatile__("" ::: "memory");
+}
 
 static void on_bus(int sig, __attribute__((unused)) siginfo_t* si,
     __attribute__((unused)) void* ctx) {
   if (sig == SIGBUS && memcmp(code, code_page, sizeof(code)) == 0) {
-    atomic_puts("EXIT-SUCCESS");
-    _exit(0);
+    siglongjmp(after_sigbus, 1);
   } else {
     const char msg[] = "replay saw invalid instruction\n";
     write(STDERR_FILENO, msg, sizeof(msg) - 1);
@@ -57,13 +61,20 @@ int main(void) {
   sigemptyset(&sa.sa_mask);
   test_assert(sigaction(SIGBUS, &sa, NULL) == 0);
 
-  /* Patch the JIT page after those syscalls, then execute it. */
-  memcpy(code_page, code, sizeof(code));
-  __builtin___clear_cache((char*)code_page, (char*)(code_page + sizeof(code)));
-
   jit_fn fn = (jit_fn)code_page;
-  fn(sigbus_page);
-
-  atomic_puts("Should have exited, but didn't");
-  return 1;
+  /* Take the SIGBUS in the JIT code twice. Each time, patch the JIT page
+   * after the last syscall (sigsetjmp's), then execute it. */
+  for (volatile int i = 0; i < 2; ++i) {
+    if (!sigsetjmp(after_sigbus, 1)) {
+      memcpy(code_page, code, sizeof(code));
+      __builtin___clear_cache((char*)code_page,
+                              (char*)(code_page + sizeof(code)));
+      before_jit();
+      fn(sigbus_page);
+      atomic_puts("JIT code returned without a SIGBUS");
+      return 1;
+    }
+  }
+  atomic_puts("EXIT-SUCCESS");
+  return 0;
 }

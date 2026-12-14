@@ -19,8 +19,9 @@ send_gdb('stepi')
 if expect_list([re.compile('Could not insert'), re.compile(r'\(rr\) ')]) == 0:
     failed('could not insert the watchpoints')
 send_gdb('delete %s' % ' '.join(str(i + 2) for i in range(watchpoints)))
-send_gdb('c')
-expect_gdb('received signal SIGBUS')
+for i in range(2):
+    send_gdb('c')
+    expect_gdb('received signal SIGBUS')
 send_gdb('c')
 expect_gdb('exited normally')
 ok()

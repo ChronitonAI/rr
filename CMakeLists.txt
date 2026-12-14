@@ -1906,7 +1906,9 @@ set(TESTS_WITH_PROGRAM
 #
 # Alphabetical, please.
 set(TESTS_WITHOUT_PROGRAM
+  async_signal_jit_break_watch
   async_signal_jit_watch
+  async_signal_jit_watch_after
   async_signal_syscalls_100
   async_signal_syscalls_1000
   bad_breakpoint
