@@ -248,6 +248,86 @@ static SimpleDebuggerExtensionCommand info_checkpoints(
   "list all checkpoints created with the 'checkpoint' command",
   invoke_info_checkpoints);
 
+static string describe_watchpoint_limit(ReplayTimeline& timeline,
+                                        AddressSpace& vm) {
+  ReplaySession& session = timeline.current_session();
+  ReplayTask* t = static_cast<ReplayTask*>(*vm.task_set().begin());
+  DebugRegCapacity capacity = t->debug_reg_capacity();
+  DebugRegCapacity budget = timeline.watchpoint_budget(t);
+  bool need = session.needs_own_debug_register(vm);
+  bool recorded = session.own_debug_register_needs_recorded();
+  string first_need;
+  if (need && recorded && vm.created_at()) {
+    auto& needs = session.trace_reader().own_breakpoint_address_spaces();
+    auto it = needs.find(vm.created_at());
+    if (it != needs.end()) {
+      first_need = " (first at event " + to_string(it->second.first_need) + ")";
+    }
+  }
+
+  stringstream out;
+  out << "Watchpoint limit: auto. ";
+  if (capacity.shared) {
+    out << "Watchpoints and hardware breakpoints in this process can use ";
+    if (budget.shared < capacity.shared) {
+      out << budget.shared << " of the " << capacity.shared
+          << " debug registers; rr "
+          << (first_need.empty() ? "may need" : "needs") << " the "
+          << capacity.shared
+          << "th to replay asynchronous events in writable or shared code"
+          << first_need << ".";
+      if (!recorded) {
+        out << " This recording does not say whether rr needs one (it was"
+               " made by an older or different rr), so rr keeps one.";
+      }
+    } else {
+      out << "all " << capacity.shared << " debug registers.";
+    }
+  } else {
+    out << "Watchpoints in this process can use all " << capacity.data
+        << " watchpoint registers; hardware breakpoints can use all "
+        << capacity.exec << " breakpoint registers";
+    if (need) {
+      out << "; once a watchpoint or hardware breakpoint has been set in "
+             "this process, rr may single-step to asynchronous events in "
+             "writable or shared code"
+          << first_need;
+    }
+    out << ".";
+  }
+  uint64_t fallbacks = session.step_to_target_fallbacks();
+  out << "\nSince replay started, rr has single-stepped to asynchronous-event "
+         "targets "
+      << fallbacks << (fallbacks == 1 ? " time" : " times")
+      << " because no debug register was free.";
+  return out.str();
+}
+
+static string invoke_watchpoint_limit(GdbServer& gdb_server, Task* t,
+                                      const vector<string>& args) {
+  ReplayTimeline* timeline = gdb_server.timeline();
+  if (!timeline) {
+    return string("Command requires a full debugging session.");
+  }
+  if (!args.empty()) {
+    return string("Usage: rr-watchpoint-limit");
+  }
+  // In a diversion, describe the replay's address space.
+  AddressSpace* vm =
+      timeline->current_session().find_address_space(t->vm()->uid());
+  if (!vm) {
+    return string("This process is not part of the recording.");
+  }
+  return describe_watchpoint_limit(*timeline, *vm);
+}
+static SimpleDebuggerExtensionCommand watchpoint_limit(
+  "rr-watchpoint-limit",
+  "Show how many debug registers watchpoints may use.\n"
+  "Watchpoints and hardware breakpoints use the CPU's debug registers.\n"
+  "rr needs one of them to replay asynchronous events in code that\n"
+  "the program writes or shares, such as JIT code.",
+  invoke_watchpoint_limit);
+
 void DebuggerExtensionCommand::init_auto_args() {
   static __attribute__((unused)) int dummy = []() {
     checkpoint.add_auto_arg("rr-where");

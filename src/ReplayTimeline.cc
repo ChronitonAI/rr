@@ -747,6 +747,18 @@ bool ReplayTimeline::has_watchpoint_at_address(ReplayTask* t,
          get<1>(*it) == addr && get<2>(*it) == num_bytes && get<3>(*it) == type;
 }
 
+DebugRegCapacity ReplayTimeline::watchpoint_budget(ReplayTask* t) {
+  DebugRegCapacity budget = t->debug_reg_capacity();
+  // Replay's breakpoint at an asynchronous event can need a debug register
+  // (see ReplaySession::emulate_async_signal()). On x86 one stays free for it.
+  // On aarch64, Task::set_debug_regs() writes every breakpoint register and
+  // the kernel then keeps them all for ptrace, so none would stay free.
+  if (budget.shared > 0 && current->needs_own_debug_register(*t->vm())) {
+    --budget.shared;
+  }
+  return budget;
+}
+
 void ReplayTimeline::remove_breakpoints_and_watchpoints() {
   unapply_breakpoints_and_watchpoints();
   breakpoints.clear();

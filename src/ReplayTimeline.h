@@ -150,6 +150,11 @@ public:
   bool has_breakpoint_at_address(ReplayTask* t, remote_code_ptr addr);
   bool has_watchpoint_at_address(ReplayTask* t, remote_ptr<void> addr,
                                  size_t num_bytes, WatchType type);
+  /**
+   * The debug registers that watchpoints and hardware breakpoints in |t|'s
+   * address space can use.
+   */
+  DebugRegCapacity watchpoint_budget(ReplayTask* t);
 
   /**
    * Ensure that reverse execution never proceeds into an event before

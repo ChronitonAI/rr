@@ -1127,9 +1127,7 @@ static bool is_same_execution_point(ReplayTask* t, const Registers& rec_regs,
 }
 
 bool ReplaySession::needs_own_debug_register(const AddressSpace& vm) const {
-  if (trace_in.own_breakpoint_predicate_version() !=
-          OWN_BREAKPOINT_PREDICATE_VERSION ||
-      !vm.created_at()) {
+  if (!own_debug_register_needs_recorded() || !vm.created_at()) {
     return true;
   }
   // --share-private-mappings makes private mappings shared, so breakpoints

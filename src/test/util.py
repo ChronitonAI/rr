@@ -12,7 +12,8 @@ __all__ = [ 'expect_rr', 'expect_list', 'expect_debugger',
             'scheduler_locking_on', 'scheduler_locking_off',
             'expect_expression', 'expect_threads',
             'send_custom_command', 'stepi', 'watchpoint_at_address_fail',
-            'send_lldb', 'send_debugger', 'debugger_type', 'skipped' ]
+            'send_lldb', 'send_debugger', 'debugger_type', 'skipped',
+            'watchpoint_limit' ]
 
 # Don't use python timeout. Use test-monitor timeout instead.
 TIMEOUT_SEC = 10000
@@ -107,6 +108,18 @@ def watchpoint_at_address_fail(address, size):
         send_gdb(f'delete {wp}')
     else:
         expect_debugger(r'creation failed')
+
+# Runs 'rr-watchpoint-limit |arg|' and expects the limit |limit|. Returns
+# the description of the limit and how often rr single-stepped to
+# asynchronous-event targets.
+def watchpoint_limit(arg='', limit='auto'):
+    send_gdb(('rr-watchpoint-limit ' + arg).strip())
+    expect_gdb(r'Watchpoint limit: %s\. ([^\r\n]*)' % limit)
+    description = last_match().group(1)
+    expect_gdb(r'Since replay started, rr has single-stepped to '
+               r'asynchronous-event targets (\d+) times? because no debug '
+               r'register was free\.')
+    return (description, int(last_match().group(1)))
 
 def delete_watchpoint(watchpoint):
     send_debugger(f'delete {watchpoint}', f'watchpoint delete {watchpoint}')

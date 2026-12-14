@@ -425,6 +425,14 @@ public:
    * with this rr's OWN_BREAKPOINT_PREDICATE_VERSION, says it can't.
    */
   bool needs_own_debug_register(const AddressSpace& vm) const;
+  /**
+   * Whether the trace's prediction for needs_own_debug_register() was made
+   * with this rr's OWN_BREAKPOINT_PREDICATE_VERSION.
+   */
+  bool own_debug_register_needs_recorded() const {
+    return trace_in.own_breakpoint_predicate_version() ==
+           OWN_BREAKPOINT_PREDICATE_VERSION;
+  }
 
   /**
    * The number of asynchronous events whose target rr single-stepped to

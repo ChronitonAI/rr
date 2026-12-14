@@ -1,0 +1,13 @@
+source `dirname $0`/util.sh
+
+# Replaying async_signal_jit's SIGBUSes in its JIT code needs a debug register
+# for rr's own breakpoint. Replaying simple needs none.
+record async_signal_jit$bitness
+export WATCHPOINT_LIMIT_NEED=1
+debug_gdb_only $TESTNAME_NO_BITNESS
+
+if [[ "$test_passed" == "y" ]]; then
+    record simple$bitness
+    export WATCHPOINT_LIMIT_NEED=0
+    debug_gdb_only $TESTNAME_NO_BITNESS
+fi
