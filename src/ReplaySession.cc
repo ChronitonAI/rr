@@ -1397,6 +1397,11 @@ Completion ReplaySession::emulate_async_signal(
       if (string_instruction) {
         try_hardware_breakpoint = false;
       }
+      if (try_hardware_breakpoint) {
+        // Program |t|'s watchpoints before the hardware breakpoint, so that
+        // the breakpoint can't take a debug register they need.
+        t->set_debug_regs(t->vm()->get_hw_watchpoints());
+      }
       if (try_hardware_breakpoint && t->hpc->try_set_hardware_breakpoint(regs)) {
         did_set_bpf_breakpoint = true;
       } else if (!writable_target || string_instruction) {
