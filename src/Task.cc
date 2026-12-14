@@ -2067,13 +2067,15 @@ static void query_max_bp_wp(Task* t, ssize_t* max_bp, ssize_t* max_wp) {
   *max_wp = wps.dbg_info & 0xff;
 }
 
-template <> bool set_debug_regs_arch<ARM64Arch>(Task* t,
-                                                const Task::HardwareWatchpoints& regs) {
-  ARM64Arch::user_hwdebug_state bps;
-  ARM64Arch::user_hwdebug_state wps;
-  memset(&bps, 0, sizeof(bps));
-  memset(&wps, 0, sizeof(wps));
-
+template <typename Arch>
+static DebugRegCapacity debug_reg_capacity_arch(Task* t);
+template <> DebugRegCapacity debug_reg_capacity_arch<X86Arch>(Task*) {
+  return { NUM_X86_WATCHPOINTS, 0, 0 };
+}
+template <> DebugRegCapacity debug_reg_capacity_arch<X64Arch>(Task*) {
+  return { NUM_X86_WATCHPOINTS, 0, 0 };
+}
+template <> DebugRegCapacity debug_reg_capacity_arch<ARM64Arch>(Task* t) {
   static ssize_t max_bp = -1;
   static ssize_t max_wp = -1;
   if (max_bp == -1) {
@@ -2083,6 +2085,25 @@ template <> bool set_debug_regs_arch<ARM64Arch>(Task* t,
   // Having at least one of each is architecturally guaranteed
   ASSERT(t, max_bp >= 1 && max_wp >= 1);
 
+  DebugRegCapacity capacity;
+  capacity.shared = 0;
+  capacity.exec = max_bp;
+  capacity.data = max_wp;
+  return capacity;
+}
+
+DebugRegCapacity Task::debug_reg_capacity() {
+  RR_ARCH_FUNCTION(debug_reg_capacity_arch, arch(), this);
+}
+
+template <> bool set_debug_regs_arch<ARM64Arch>(Task* t,
+                                                const Task::HardwareWatchpoints& regs) {
+  ARM64Arch::user_hwdebug_state bps;
+  ARM64Arch::user_hwdebug_state wps;
+  memset(&bps, 0, sizeof(bps));
+  memset(&wps, 0, sizeof(wps));
+
+  DebugRegCapacity capacity = t->debug_reg_capacity();
   ssize_t cur_bp = 0;
   ssize_t cur_wp = 0;
   for (auto reg : regs) {
@@ -2093,12 +2114,12 @@ template <> bool set_debug_regs_arch<ARM64Arch>(Task* t,
     while (len > 0) {
       ARM64Arch::hw_bp* bp = nullptr;
       if (reg.type == WATCH_EXEC) {
-        if (cur_bp == max_bp) {
+        if (cur_bp == capacity.exec) {
           return false;
         }
         bp = &bps.dbg_regs[cur_bp++];
       } else {
-        if (cur_wp == max_wp) {
+        if (cur_wp == capacity.data) {
           return false;
         }
         bp = &wps.dbg_regs[cur_wp++];
@@ -2132,9 +2153,10 @@ template <> bool set_debug_regs_arch<ARM64Arch>(Task* t,
     }
   }
 
-  // max_bp rather than cur_bp to make sure to clear out any unused slots
-  return t->set_aarch64_debug_regs(NT_ARM_HW_BREAK, &bps, max_bp) &&
-         t->set_aarch64_debug_regs(NT_ARM_HW_WATCH, &wps, max_wp);
+  // All registers rather than cur_bp/cur_wp to make sure to clear out any
+  // unused slots
+  return t->set_aarch64_debug_regs(NT_ARM_HW_BREAK, &bps, capacity.exec) &&
+         t->set_aarch64_debug_regs(NT_ARM_HW_WATCH, &wps, capacity.data);
 }
 
 static bool set_debug_regs_internal(Task* t, const Task::HardwareWatchpoints& regs) {

@@ -285,6 +285,27 @@ struct WatchConfig {
 };
 
 /**
+ * The debug registers that a set of watchpoints needs: |exec| for hardware
+ * breakpoints, |data| for read and write watchpoints.
+ */
+struct DebugRegCost {
+  int exec;
+  int data;
+};
+
+/**
+ * The debug registers a task has for watchpoints. On x86, hardware
+ * breakpoints and read and write watchpoints share the |shared| registers.
+ * On aarch64, hardware breakpoints use the |exec| registers and read and
+ * write watchpoints use the |data| registers.
+ */
+struct DebugRegCapacity {
+  int shared;
+  int exec;
+  int data;
+};
+
+/**
  * Models the address space for a set of tasks.  This includes the set
  * of mapped pages, and the resources those mappings refer to.
  */
@@ -660,6 +681,12 @@ public:
     return get_watchpoints_internal(ALL_WATCHPOINTS, UNALIGNED,
       DONT_UPDATE_WATCHPOINT_REGISTER_ASSIGNMENTS);
   }
+
+  /**
+   * The debug registers that an address space with exactly the watchpoints
+   * |watches| would program.
+   */
+  static DebugRegCost debug_reg_cost(const std::vector<WatchConfig>& watches);
 
   /**
    * Save all watchpoint state onto a stack.
@@ -1054,6 +1081,16 @@ private:
   std::vector<WatchConfig> get_watchpoints_internal(WatchpointFilter filter,
         WatchpointAlignment alignment,
         UpdateWatchpointRegisterAssignments update_watchpoint_register_assignments);
+  /**
+   * Append to |regs| the WatchConfigs for watching the accesses in
+   * |watching| (a combination of EXEC_BIT, READ_BIT and WRITE_BIT) to
+   * |range|. If |assigned_regs| is non-null, append to it the indices in
+   * |regs| of the WatchConfigs that detect exec and read accesses.
+   */
+  static void configure_watchpoint(std::vector<WatchConfig>& regs,
+                                   const MemoryRange& range, int watching,
+                                   std::vector<int8_t>* assigned_regs,
+                                   WatchpointAlignment alignment);
 
   /**
    * Construct a minimal set of watchpoints to be enabled based

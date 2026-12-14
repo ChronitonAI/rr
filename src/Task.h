@@ -663,6 +663,12 @@ public:
    */
   bool set_debug_regs(const HardwareWatchpoints& watchpoints);
 
+  /**
+   * The debug registers this task has for watchpoints and hardware
+   * breakpoints.
+   */
+  DebugRegCapacity debug_reg_capacity();
+
   bool set_aarch64_debug_regs(int which, ARM64Arch::user_hwdebug_state *regs, size_t nregs);
   bool get_aarch64_debug_regs(int which, ARM64Arch::user_hwdebug_state *regs);
 

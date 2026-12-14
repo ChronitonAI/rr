@@ -2178,18 +2178,46 @@ vector<WatchConfig> AddressSpace::get_watchpoints_internal(
       kv.second.debug_regs_for_exec_read.clear();
       assigned_regs = &kv.second.debug_regs_for_exec_read;
     }
-    const MemoryRange& r = kv.first;
-    int watching = kv.second.watched_bits();
-    if (EXEC_BIT & watching) {
-      configure_watch_registers(result, r, WATCH_EXEC, assigned_regs, alignment);
-    }
-    if (READ_BIT & watching) {
-      configure_watch_registers(result, r, WATCH_READWRITE, assigned_regs, alignment);
-    } else if (WRITE_BIT & watching) {
-      configure_watch_registers(result, r, WATCH_WRITE, nullptr, alignment);
-    }
+    configure_watchpoint(result, kv.first, kv.second.watched_bits(),
+                         assigned_regs, alignment);
   }
   return result;
+}
+
+/* static */ void AddressSpace::configure_watchpoint(
+    vector<WatchConfig>& regs, const MemoryRange& range, int watching,
+    vector<int8_t>* assigned_regs, WatchpointAlignment alignment) {
+  if (EXEC_BIT & watching) {
+    configure_watch_registers(regs, range, WATCH_EXEC, assigned_regs, alignment);
+  }
+  if (READ_BIT & watching) {
+    configure_watch_registers(regs, range, WATCH_READWRITE, assigned_regs, alignment);
+  } else if (WRITE_BIT & watching) {
+    configure_watch_registers(regs, range, WATCH_WRITE, nullptr, alignment);
+  }
+}
+
+/* static */ DebugRegCost AddressSpace::debug_reg_cost(
+    const vector<WatchConfig>& watches) {
+  // Merge |watches| the way add_watchpoint() does.
+  std::map<MemoryRange, int> watching;
+  for (auto& w : watches) {
+    watching[range_for_watchpoint(w.addr, w.num_bytes)] |=
+        access_bits_of(w.type);
+  }
+  vector<WatchConfig> regs;
+  for (auto& kv : watching) {
+    configure_watchpoint(regs, kv.first, kv.second, nullptr, ALIGNED);
+  }
+  DebugRegCost cost = { 0, 0 };
+  for (auto& reg : regs) {
+    if (reg.type == WATCH_EXEC) {
+      ++cost.exec;
+    } else {
+      ++cost.data;
+    }
+  }
+  return cost;
 }
 
 bool AddressSpace::has_any_watchpoint_changes() {
