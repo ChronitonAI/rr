@@ -28,6 +28,17 @@ namespace rr {
  */
 const int FORWARD_COMPATIBILITY_VERSION = 4;
 
+/**
+ * Bump this when a change to rr changes which asynchronous events the recorder
+ * finds need a debug register for replay's own breakpoint, or at which ones
+ * replay takes one, in either direction: e.g. a new classification of
+ * asynchronous signals, a change to
+ * AddressSpace::is_breakpoint_in_private_read_only_memory(), or a new user of
+ * that debug register. Replay trusts the recorded needs only in traces with
+ * exactly this version, because older rr can replay newer traces too.
+ */
+const uint32_t OWN_BREAKPOINT_PREDICATE_VERSION = 1;
+
 struct CPUIDRecord;
 struct DisableCPUIDFeatures;
 class KernelMapping;
@@ -37,6 +48,22 @@ struct TraceUuid;
 struct WriteHole {
   uint64_t offset;
   uint64_t size;
+};
+
+/**
+ * An address space in which replaying an asynchronous event needs a debug
+ * register for rr's own breakpoint.
+ */
+struct TraceOwnBreakpointAddressSpace {
+  // The time of the TaskEvent (exec, or clone without CLONE_VM) that created
+  // the address space. See AddressSpace::created_at().
+  FrameTime created_at;
+  // The recorded tid of the task it was created for.
+  pid_t tid;
+  // The executable at first_need.
+  std::string exe;
+  // The first asynchronous event in it that needs a debug register.
+  FrameTime first_need;
 };
 
 enum class MemWriteSizeValidation {
@@ -293,6 +320,18 @@ public:
     DEBUG_ASSERT(value < 64);
     max_virtual_address_size = std::max(max_virtual_address_size, value);
   }
+  /**
+   * Note that replaying the asynchronous event at the current time needs a
+   * debug register for rr's own breakpoint in the address space created at
+   * |created_at| for |tid|, which now runs |exe|.
+   */
+  void note_own_breakpoint_need(FrameTime created_at, pid_t tid,
+                                const std::string& exe) {
+    if (!own_breakpoint_address_spaces.count(created_at)) {
+      own_breakpoint_address_spaces[created_at] = { created_at, tid, exe,
+                                                    global_time };
+    }
+  }
 
   enum CloseStatus {
     /**
@@ -364,6 +403,8 @@ private:
   };
   std::vector<DeferredRawData> raw_recs_at_end_of_frame;
   std::vector<CPUIDRecord> cpuid_records;
+  std::map<FrameTime, TraceOwnBreakpointAddressSpace>
+      own_breakpoint_address_spaces;
   TicksSemantics ticks_semantics_;
   // Keep the 'incomplete' (later renamed to 'version') file open until we
   // rename it, so our flock() lock stays held on it.
@@ -547,6 +588,21 @@ public:
   int32_t node_id() const {
     return node_id_;
   }
+  /**
+   * The version of the prediction in own_breakpoint_address_spaces(), or 0
+   * if the recorder made none. See OWN_BREAKPOINT_PREDICATE_VERSION.
+   */
+  uint32_t own_breakpoint_predicate_version() const {
+    return own_breakpoint_predicate_version_;
+  }
+  /**
+   * The address spaces in which replaying an asynchronous event needs a debug
+   * register for rr's own breakpoint, by creation time.
+   */
+  const std::map<FrameTime, TraceOwnBreakpointAddressSpace>&
+  own_breakpoint_address_spaces() const {
+    return own_breakpoint_address_spaces_;
+  }
   bool aarch64_pauth() const { return aarch64_pauth_; }
   bool aarch64_tpidr() const { return aarch64_tpidr_; }
 
@@ -598,6 +654,9 @@ private:
   bool aarch64_pauth_;
   bool aarch64_tpidr_;
   int32_t node_id_;
+  uint32_t own_breakpoint_predicate_version_;
+  std::map<FrameTime, TraceOwnBreakpointAddressSpace>
+      own_breakpoint_address_spaces_;
   uint32_t syscallbuf_fds_disabled_size_;
   uint32_t syscallbuf_hdr_size_;
   int required_forward_compatibility_version_;

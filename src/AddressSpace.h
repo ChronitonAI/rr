@@ -866,6 +866,15 @@ public:
   void set_first_run_event(FrameTime event) { first_run_event_ = event; }
   FrameTime first_run_event() { return first_run_event_; }
 
+  /**
+   * The time of the recorded TaskEvent that created this address space: an
+   * exec, or a clone without CLONE_VM. 0 for the initial address space before
+   * its first exec. Copies made for checkpoints and diversions, and address
+   * spaces forked in diversions, have their original's.
+   */
+  FrameTime created_at() const { return created_at_; }
+  void set_created_at(FrameTime event) { created_at_ = event; }
+
   const std::vector<uint8_t>& saved_auxv() { return saved_auxv_; }
   void save_auxv(Task* t);
 
@@ -1352,6 +1361,8 @@ private:
    * 0 if no such event has occurred.
    */
   FrameTime first_run_event_;
+
+  FrameTime created_at_;
 
   std::set<remote_ptr<uint16_t>> stap_semaphores;
 

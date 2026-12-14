@@ -61,6 +61,19 @@ struct UtsName {
   domainname @5 :CString;
 }
 
+# An address space in which replaying an asynchronous event needs a debug
+# register for rr's own breakpoint
+struct OwnBreakpointAddressSpace {
+  # The TaskEvent (exec, or clone without CLONE_VM) that created it
+  createdAt @0 :FrameTime;
+  # Recorded tid of the task it was created for
+  tid @1 :Tid;
+  # The executable at firstNeed
+  exe @2 :CString;
+  # The first asynchronous event in it that needs a debug register
+  firstNeed @3 :FrameTime;
+}
+
 # The 'version' file contains an ASCII version number followed by a newline.
 # The version number is currently 85 and increments only when there's a
 # backwards-incompatible change. See TRACE_VERSION.
@@ -171,6 +184,12 @@ struct Header {
   # The node ID returned by getcpu() or -1 if that was not captured or the
   # tracee was not bound to a CPU.
   nodeId @33 :Int32 = -1;
+  # The version of the prediction in ownBreakpointAddressSpaces. See
+  # OWN_BREAKPOINT_PREDICATE_VERSION. 0 if this trace has none.
+  ownBreakpointPredicateVersion @34 :UInt32 = 0;
+  # The address spaces in which replaying an asynchronous event needs a debug
+  # register for rr's own breakpoint, in createdAt order
+  ownBreakpointAddressSpaces @35 :List(OwnBreakpointAddressSpace);
 }
 
 # A file descriptor belonging to a task

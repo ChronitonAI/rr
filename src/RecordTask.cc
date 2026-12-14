@@ -2249,6 +2249,19 @@ void RecordTask::record_event(Event ev, FlushSyscallbuf flush,
     ASSERT(this, !invalid_rseq_cs) << "Invalid rseq_cs found, not currently emulated properly by rr (should segfault)";
   }
 
+  // Replay runs to an asynchronous event with a breakpoint at its ip (see
+  // ReplaySession::emulate_async_signal()). Outside private read-only memory
+  // that is a hardware breakpoint, which needs a debug register. Replay
+  // assumes that need in address spaces with created_at() 0.
+  if ((ev.type() == EV_SCHED ||
+       (ev.type() == EV_SIGNAL &&
+        !treat_signal_event_as_deterministic(ev.Signal()))) &&
+      as->created_at() &&
+      !as->is_breakpoint_in_private_read_only_memory(registers->ip())) {
+    trace_writer().note_own_breakpoint_need(as->created_at(), as->uid().tid(),
+                                            as->exe_image());
+  }
+
   trace_writer().write_frame(this, ev, registers, extra_registers);
   LOG(debug) << "Wrote event " << ev << " for time " << current_time;
 

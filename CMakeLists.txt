@@ -2027,6 +2027,7 @@ set(TESTS_WITHOUT_PROGRAM
   term_trace_cpu
   trace_events
   traceinfo
+  traceinfo_own_breakpoint
   transient_fault_replay_all
   tty
   unmap_vdso

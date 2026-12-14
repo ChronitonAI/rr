@@ -1561,6 +1561,19 @@ void TraceWriter::close(CloseStatus status, const TraceUuid* uuid) {
   header.setPreloadLibraryPageSize(PRELOAD_LIBRARY_PAGE_SIZE);
   header.setMaxVirtualAddressSize(max_virtual_address_size);
   header.setCpuImproperlyConfigured(to_tristate(PerfCounters::improperly_configured()));
+  header.setOwnBreakpointPredicateVersion(OWN_BREAKPOINT_PREDICATE_VERSION);
+  {
+    auto list = header.initOwnBreakpointAddressSpaces(
+        own_breakpoint_address_spaces.size());
+    size_t i = 0;
+    for (const auto& it : own_breakpoint_address_spaces) {
+      auto entry = list[i++];
+      entry.setCreatedAt(it.second.created_at);
+      entry.setTid(it.second.tid);
+      entry.setExe(str_to_data(it.second.exe));
+      entry.setFirstNeed(it.second.first_need);
+    }
+  }
 
   if (this->bind_to_cpu >= 0) {
     // This relies on this thread being bound to the same CPU.
@@ -1817,6 +1830,13 @@ TraceReader::TraceReader(const string& dir)
       break;
   }
   node_id_ = header.getNodeId();
+  own_breakpoint_predicate_version_ = header.getOwnBreakpointPredicateVersion();
+  for (auto entry : header.getOwnBreakpointAddressSpaces()) {
+    own_breakpoint_address_spaces_[entry.getCreatedAt()] = {
+      entry.getCreatedAt(), entry.getTid(), data_to_str(entry.getExe()),
+      entry.getFirstNeed()
+    };
+  }
 
   const auto& uname = header.getUname();
   uname_.sysname = data_to_str(uname.getSysname());
@@ -1857,6 +1877,8 @@ TraceReader::TraceReader(const TraceReader& other)
   cpu_improperly_configured_known_ = other.cpu_improperly_configured_known_;
   cpu_improperly_configured_ = other.cpu_improperly_configured_;
   node_id_ = other.node_id_;
+  own_breakpoint_predicate_version_ = other.own_breakpoint_predicate_version_;
+  own_breakpoint_address_spaces_ = other.own_breakpoint_address_spaces_;
   aarch64_pauth_ = other.aarch64_pauth_;
   aarch64_tpidr_ = other.aarch64_tpidr_;
   exclusion_range_ = other.exclusion_range_;

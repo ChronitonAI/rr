@@ -3973,6 +3973,7 @@ static Switchable prepare_clone(RecordTask* t, TaskSyscallState& syscall_state) 
   if (flags & CLONE_VM) {
     init_scratch_memory(new_task);
   } else {
+    new_task->vm()->set_created_at(t->trace_writer().time());
     init_forked_task_buffers(new_task, t);
   }
 
@@ -6596,6 +6597,7 @@ static void process_execve(RecordTask* t, TaskSyscallState& syscall_state) {
 
   syscall_state.exec_saved_event->set_pac_data(t->pac_keys());
   t->session().trace_writer().write_task_event(*syscall_state.exec_saved_event);
+  t->vm()->set_created_at(t->trace_writer().time());
 
   {
     AutoRemoteSyscalls remote(t, AutoRemoteSyscalls::DISABLE_MEMORY_PARAMS);

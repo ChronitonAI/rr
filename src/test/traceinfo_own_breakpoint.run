@@ -1,0 +1,13 @@
+source `dirname $0`/util.sh
+
+# Replaying async_signal_jit's SIGBUS in its JIT code needs a debug register
+# for rr's own breakpoint. Replaying simple needs none.
+record async_signal_jit$bitness
+_RR_TRACE_DIR="$workdir" $RR_EXE $GLOBAL_OPTIONS traceinfo > jit.txt || failed "traceinfo failed"
+[[ `grep -c '"createdAt":' < jit.txt` == 1 ]] || failed "expected one address space for async_signal_jit"
+grep -q '"exe":"[^"]*/async_signal_jit[^"/]*",' < jit.txt || failed "missing async_signal_jit's exe"
+
+record simple$bitness
+_RR_TRACE_DIR="$workdir" $RR_EXE $GLOBAL_OPTIONS traceinfo > simple.txt || failed "traceinfo failed"
+grep -q '"ownBreakpointAddressSpaces":' < simple.txt || failed "missing ownBreakpointAddressSpaces"
+! grep -q '"createdAt":' < simple.txt || failed "expected no address spaces for simple"

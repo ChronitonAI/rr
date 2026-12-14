@@ -297,6 +297,7 @@ template <typename Arch> static void prepare_clone(ReplayTask* t) {
 
   bool shares_vm = syscall_shares_vm<Arch>(r);
   if (!shares_vm) {
+    new_task->vm()->set_created_at(t->current_frame_time());
     // It's hard to imagine a scenario in which it would
     // be useful to inherit breakpoints (along with their
     // refcounts) across a non-VM-sharing clone, but for
@@ -498,6 +499,7 @@ static void process_execve(ReplayTask* t, const TraceFrame& trace_frame,
                                ? kms[exe_km].fsname()
                                : datas[exe_km].file_name;
   t->post_exec_syscall(exe_name, kms[exe_km].fsname());
+  t->vm()->set_created_at(t->current_frame_time());
   t->vm()->set_interp_base(tte.interp_base());
   t->vm()->set_interp_name(tte.interp_name());
   if (!t->set_pac_keys(tte.pac_data())) {

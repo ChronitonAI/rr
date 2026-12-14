@@ -1992,7 +1992,8 @@ AddressSpace::AddressSpace(Task* t, const string& exe, uint32_t exec_count)
       do_breakpoint_fault_addr_(nullptr),
       stopping_breakpoint_table_(nullptr),
       stopping_breakpoint_table_entry_size_(0),
-      first_run_event_(0) {
+      first_run_event_(0),
+      created_at_(0) {
   // TODO: this is a workaround of
   // https://github.com/rr-debugger/rr/issues/1113 .
   if (session_->done_initial_exec()) {
@@ -2038,7 +2039,8 @@ AddressSpace::AddressSpace(Session* session, const AddressSpace& o,
       saved_interpreter_base_(o.saved_interpreter_base_),
       saved_ld_path_(o.saved_ld_path_),
       last_free_memory(o.last_free_memory),
-      first_run_event_(0) {
+      first_run_event_(0),
+      created_at_(o.created_at_) {
   // Our memory (including preload_globals) is a copy of `o`'s, and our tasks'
   // fd tables start out as copies of its tasks' fd tables, writable-fd caches
   // included.

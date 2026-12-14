@@ -109,6 +109,23 @@ static int dump_trace_info(const string& trace_dir, FILE* out) {
     fprintf(out, "  \"cpuImproperlyConfigured\":%s,\n", cpu_improperly_configured ? "true" : "false");
   }
 
+  fprintf(out, "  \"ownBreakpointPredicateVersion\":%u,\n",
+          trace.own_breakpoint_predicate_version());
+  fputs("  \"ownBreakpointAddressSpaces\":[", out);
+  bool first = true;
+  for (const auto& it : trace.own_breakpoint_address_spaces()) {
+    const TraceOwnBreakpointAddressSpace& as = it.second;
+    if (!first) {
+      fputc(',', out);
+    }
+    first = false;
+    fprintf(out,
+            "\n    {\"createdAt\":%lld,\"tid\":%d,\"exe\":\"%s\",\"firstNeed\":%lld}",
+            (long long)as.created_at, as.tid, json_escape(as.exe).c_str(),
+            (long long)as.first_need);
+  }
+  fputs("\n  ],\n", out);
+
   if (!trace.uname().sysname.empty()) {
     const auto& uname = trace.uname();
     fputs("  \"uname\":{", out);
