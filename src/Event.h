@@ -171,6 +171,12 @@ struct SignalEvent {
 };
 
 /**
+ * Return true if replay raises this signal by executing the tracee's code,
+ * false if replay must deliver it at the recorded execution point.
+ */
+bool treat_signal_event_as_deterministic(const SignalEvent& ev);
+
+/**
  * Syscall events track syscalls through entry into the kernel,
  * processing in the kernel, and exit from the kernel.
  *

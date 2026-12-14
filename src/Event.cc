@@ -227,6 +227,29 @@ std::string Event::type_name() const {
   }
 }
 
+bool treat_signal_event_as_deterministic(const SignalEvent& ev) {
+  if (ev.siginfo.si_signo == SIGBUS) {
+    // SIGBUS signals are delivered on accesses to mapped files which are in
+    // the mapping but past EOF. We don't necessarily emulate these file
+    // lengths accurately so don't rely on SIGBUS being delivered
+    // deterministically.
+    return false;
+  }
+  if (ev.siginfo.si_signo == SIGTRAP &&
+      (ev.siginfo.si_code == TRAP_HWBKPT || ev.siginfo.si_code == TRAP_TRACE)) {
+    // Hardware breakpoint and watchpoint trap events don't happen during replay.
+    // On x86 such a trap has TRAP_TRACE when it coincides with a singlestep
+    // (other singlestep traps are recorded as nondeterministic).
+    return false;
+  }
+  if (ev.siginfo.si_signo == SIGSEGV && ev.siginfo.si_code == SEGV_PKUERR) {
+    // We don't set up memory protection key state, so pkey-triggered signals
+    // won't happen.
+    return false;
+  }
+  return ev.deterministic == DETERMINISTIC_SIG;
+}
+
 const char* state_name(SyscallState state) {
   switch (state) {
 #define CASE(_id)                                                              \
