@@ -1238,6 +1238,8 @@ Completion ReplaySession::emulate_async_signal(
   bool pending_SIGTRAP = false;
   bool did_set_internal_breakpoints = false;
   bool did_set_bpf_breakpoint = false;
+  // Set when we can't put a breakpoint on the target: we then step to it.
+  bool step_to_target_ip = false;
   RunCommand SIGTRAP_run_command = RUN_CONTINUE;
 
   /* Step 2: more slowly, find our way to the target ticks and
@@ -1363,7 +1365,9 @@ Completion ReplaySession::emulate_async_signal(
     /* At this point, we've proven that we're not at the
      * target execution point, and we've ensured the
      * internal breakpoints are unset. */
-    if (USE_BREAKPOINT_TARGET && regs.ip() != t->regs().ip()) {
+    bool step_to_target = !USE_BREAKPOINT_TARGET ||
+        regs.ip() == t->regs().ip() || step_to_target_ip;
+    if (!step_to_target) {
       /* Case (4) above: set a breakpoint on the
        * target $ip and PTRACE_CONT in an attempt to
        * execute as many non-trapped insns as we
@@ -1378,16 +1382,20 @@ Completion ReplaySession::emulate_async_signal(
        * no slower than single-stepping our way to
        * the target execution point. */
       LOG(debug) << "    breaking on target $ip";
-      bool try_hardware_breakpoint =
+      bool writable_target =
         !t->vm()->is_breakpoint_in_private_read_only_memory(ip);
+      bool try_hardware_breakpoint = writable_target;
 #ifdef BPF
       // BPF can make this much much faster in some cases.
       try_hardware_breakpoint = true;
 #endif
-      if (is_x86_string_instruction_at(t, ip)) {
+      bool string_instruction = is_x86_string_instruction_at(t, ip);
+      if (string_instruction) {
         try_hardware_breakpoint = false;
       }
-      if (!try_hardware_breakpoint || !t->hpc->try_set_hardware_breakpoint(regs)) {
+      if (try_hardware_breakpoint && t->hpc->try_set_hardware_breakpoint(regs)) {
+        did_set_bpf_breakpoint = true;
+      } else if (!writable_target || string_instruction) {
         t->vm()->add_breakpoint(ip, BKPT_INTERNAL);
 
         if (in_syscallbuf_syscall_hook) {
@@ -1395,16 +1403,24 @@ Completion ReplaySession::emulate_async_signal(
         }
         did_set_internal_breakpoints = true;
       } else {
-        did_set_bpf_breakpoint = true;
+        // No debug register is free, and the tracee could overwrite a
+        // software breakpoint in writable code.
+        LOG(debug) << "    no hardware breakpoint; stepping to target $ip";
+        step_to_target = step_to_target_ip = true;
       }
-      continue_or_step(t, constraints, RESUME_UNLIMITED_TICKS);
-      SIGTRAP_run_command = constraints.command;
-    } else {
+      if (!step_to_target) {
+        continue_or_step(t, constraints, RESUME_UNLIMITED_TICKS);
+        SIGTRAP_run_command = constraints.command;
+      }
+    }
+    if (step_to_target) {
       /* Case (3) above: we can't put a breakpoint
        * on the $ip, because resuming execution
        * would just trap and we'd be back where we
-       * started.  Single-step or fast-forward past it. */
-      LOG(debug) << "    (fast-forwarding over target $ip)";
+       * started, or we can't put a breakpoint there at all.
+       * Single-step or fast-forward past it. */
+      LOG(debug) << "    (fast-forwarding over "
+                 << (regs.ip() == t->regs().ip() ? "target $ip)" : "$ip)");
       /* Just do whatever the user asked for if the user requested
        * singlestepping
        * or there is user breakpoint at the run address. The latter is safe
@@ -1416,14 +1432,13 @@ Completion ReplaySession::emulate_async_signal(
         continue_or_step(t, constraints, RESUME_UNLIMITED_TICKS);
         SIGTRAP_run_command = constraints.command;
       } else {
-        vector<const Registers*> states = constraints.stop_before_states;
+        StepConstraints step_constraints = constraints;
+        step_constraints.command = RUN_SINGLESTEP_FAST_FORWARD;
         // This state may not be relevant if we don't have the correct tick
         // count yet. But it doesn't hurt to push it on anyway.
-        states.push_back(&regs);
-        fast_forward_status |=
-            fast_forward_through_instruction(t, RESUME_SINGLESTEP, states);
+        step_constraints.stop_before_states.push_back(&regs);
+        continue_or_step(t, step_constraints, RESUME_UNLIMITED_TICKS);
         SIGTRAP_run_command = RUN_SINGLESTEP_FAST_FORWARD;
-        check_pending_sig(t);
       }
     }
     pending_SIGTRAP = SIGTRAP == t->stop_sig();

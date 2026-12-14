@@ -379,7 +379,8 @@ static int64_t read_counter(ScopedFd& fd) {
   return val;
 }
 
-// Can return a closed fd if `tid > 0` and the task was just SIGKILLed.
+// Can return a closed fd if `tid > 0` and the task was just SIGKILLed, or
+// if no debug register is free for a breakpoint.
 static ScopedFd start_counter(pid_t tid, int group_fd,
                               struct perf_event_attr* attr,
                               bool* disabled_txcp = nullptr) {
@@ -441,6 +442,11 @@ static ScopedFd start_counter(pid_t tid, int group_fd,
         break;
       case ESRCH:
         if (tid > 0) {
+          break;
+        }
+        RR_FALLTHROUGH;
+      case ENOSPC:
+        if (errno == ENOSPC && attr->type == PERF_TYPE_BREAKPOINT) {
           break;
         }
         RR_FALLTHROUGH;
@@ -1416,6 +1422,9 @@ std::shared_ptr<BpfAccelerator> BpfAccelerator::singleton;
 ScopedFd BpfAccelerator::create_counter(pid_t tid) {
   attr.bp_addr = 0;
   ScopedFd fd = start_counter(tid, -1, &attr);
+  if (!fd.is_open()) {
+    return fd;
+  }
 
   struct f_owner_ex own;
   own.type = F_OWNER_TID;
@@ -1451,6 +1460,9 @@ static ScopedFd create_hw_breakpoint_counter(pid_t tid, remote_code_ptr ip) {
   struct perf_event_attr attr = init_hw_breakpoint_attr();
   attr.bp_addr = ip.register_value();
   ScopedFd fd = start_counter(tid, -1, &attr);
+  if (!fd.is_open()) {
+    return fd;
+  }
 
   struct f_owner_ex own;
   own.type = F_OWNER_TID;
