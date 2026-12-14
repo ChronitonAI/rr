@@ -251,7 +251,9 @@ ReplaySession::ReplaySession(const std::string& dir, const Flags& flags)
       trace_start_time(0),
       suppress_stdio_before_event_(0),
       always_free_address_space_fast(make_shared<MemoryRanges>()),
-      always_free_address_space_accurate(make_shared<MemoryRanges>()) {
+      always_free_address_space_accurate(make_shared<MemoryRanges>()),
+      step_to_target_fallbacks_(make_shared<uint64_t>(0)),
+      step_to_target_fallback_event_(0) {
   if (trace_in.required_forward_compatibility_version() > FORWARD_COMPATIBILITY_VERSION) {
     CLEAN_FATAL()
       << "This rr build is too old to replay the trace (we support forward compatibility version "
@@ -379,7 +381,9 @@ ReplaySession::ReplaySession(const ReplaySession& other)
       trace_start_time(other.trace_start_time),
       suppress_stdio_before_event_(other.suppress_stdio_before_event_),
       always_free_address_space_fast(other.always_free_address_space_fast),
-      always_free_address_space_accurate(other.always_free_address_space_accurate) {}
+      always_free_address_space_accurate(other.always_free_address_space_accurate),
+      step_to_target_fallbacks_(other.step_to_target_fallbacks_),
+      step_to_target_fallback_event_(other.step_to_target_fallback_event_) {}
 
 ReplaySession::~ReplaySession() {
   flush_remix_module_state();
@@ -1122,6 +1126,37 @@ static bool is_same_execution_point(ReplayTask* t, const Registers& rec_regs,
   return true;
 }
 
+bool ReplaySession::needs_own_debug_register(const AddressSpace& vm) const {
+  if (trace_in.own_breakpoint_predicate_version() !=
+          OWN_BREAKPOINT_PREDICATE_VERSION ||
+      !vm.created_at()) {
+    return true;
+  }
+  // --share-private-mappings makes private mappings shared, so breakpoints
+  // there need debug registers that recording didn't predict.
+  return flags_.share_private_mappings ||
+         trace_in.own_breakpoint_address_spaces().count(vm.created_at()) > 0;
+}
+
+/**
+ * Called when the breakpoint on the current event's target ip needs a debug
+ * register in |t|. Check that the recording predicted that.
+ */
+void ReplaySession::check_own_debug_register_prediction(ReplayTask* t) {
+  if (needs_own_debug_register(*t->vm())) {
+    return;
+  }
+  static bool warned = false;
+  if (!warned) {
+    warned = true;
+    LOG(warn) << "The recording predicted that no asynchronous event in "
+              << t->vm()->exe_image()
+              << " needs a debug register for rr's breakpoint, but event "
+              << trace_frame.time() << " does";
+  }
+  DEBUG_ASSERT(0 && "Debug register need missing from the recording");
+}
+
 /**
  * Run execution forwards for |t| until |ticks| is reached, and the $ip
  * reaches the recorded $ip.  Return COMPLETE if successful or INCOMPLETE if an
@@ -1397,6 +1432,9 @@ Completion ReplaySession::emulate_async_signal(
       if (string_instruction) {
         try_hardware_breakpoint = false;
       }
+      if (writable_target && !string_instruction) {
+        check_own_debug_register_prediction(t);
+      }
       if (try_hardware_breakpoint) {
         // Program |t|'s watchpoints before the hardware breakpoint, so that
         // the breakpoint can't take a debug register they need.
@@ -1416,6 +1454,10 @@ Completion ReplaySession::emulate_async_signal(
         // software breakpoint in writable code.
         LOG(debug) << "    no hardware breakpoint; stepping to target $ip";
         step_to_target = step_to_target_ip = true;
+        if (step_to_target_fallback_event_ != trace_frame.time()) {
+          step_to_target_fallback_event_ = trace_frame.time();
+          ++*step_to_target_fallbacks_;
+        }
       }
       if (!step_to_target) {
         continue_or_step(t, constraints, RESUME_UNLIMITED_TICKS);

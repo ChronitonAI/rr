@@ -419,6 +419,22 @@ public:
   bool mark_stdio() const override;
   bool echo_stdio() const;
 
+  /**
+   * Whether replaying an asynchronous event in |vm| can need a debug register
+   * for rr's own breakpoint. False only where the trace's prediction, made
+   * with this rr's OWN_BREAKPOINT_PREDICATE_VERSION, says it can't.
+   */
+  bool needs_own_debug_register(const AddressSpace& vm) const;
+
+  /**
+   * The number of asynchronous events whose target rr single-stepped to
+   * because no debug register was free for its breakpoint. All clones of a
+   * session share the count.
+   */
+  uint64_t step_to_target_fallbacks() const {
+    return *step_to_target_fallbacks_;
+  }
+
 private:
   ReplaySession(const std::string& dir, const Flags& flags);
   ReplaySession(const ReplaySession& other);
@@ -466,6 +482,7 @@ private:
   void check_approaching_ticks_target(ReplayTask* t,
                                       const StepConstraints& constraints,
                                       BreakStatus& break_status);
+  void check_own_debug_register_prediction(ReplayTask* t);
 
   void clear_syscall_bp();
 
@@ -499,6 +516,10 @@ private:
 
   std::shared_ptr<MemoryRanges> always_free_address_space_fast;
   std::shared_ptr<MemoryRanges> always_free_address_space_accurate;
+
+  std::shared_ptr<uint64_t> step_to_target_fallbacks_;
+  // The last event counted in step_to_target_fallbacks_.
+  FrameTime step_to_target_fallback_event_;
 };
 
 void emergency_check_intel_pt(ReplayTask* t, std::ostream& stream);
