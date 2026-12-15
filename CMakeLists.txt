@@ -1836,6 +1836,7 @@ set(TESTS_WITH_PROGRAM
   seekticks_threads
   segfault
   segv_in_syscallbuf
+  segv_in_syscallbuf_desched
   segv_in_syscallbuf_race
   setuid
   shared_map

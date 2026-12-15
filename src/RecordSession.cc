@@ -1004,7 +1004,8 @@ void RecordSession::task_continue(const StepState& step_state) {
 
 /**
  * Step |t| forward until the tracee syscall that disarms the desched
- * event. If a signal becomes pending in the interim, we stash it.
+ * event, or until the syscallbuf code raises a deterministic signal.
+ * If a signal becomes pending in the interim, we stash it.
  * This allows the caller to deliver the signal after this returns.
  * (In reality the desched event will already have been disarmed before we
  * enter this function.)
@@ -1048,6 +1049,17 @@ static void advance_to_disarm_desched_syscall(RecordTask* t) {
       LOG(debug) << "  coalescing pending " << signal_name(sig);
       continue;
     }
+    if (sig && is_deterministic_signal(t) == DETERMINISTIC_SIG) {
+      // The syscallbuf code raised this signal, e.g. a SIGSEGV when it copies
+      // the syscall's results to a buffer that the tracee passed, and
+      // resuming would raise it again. Stash it ahead of the signals that
+      // earlier iterations stashed and stop here; the signal is delivered
+      // next (see is_safe_to_deliver_signal()).
+      LOG(debug) << "  " << signal_name(sig)
+                 << " raised in syscallbuf code; stopping";
+      t->stash_synthetic_sig(t->get_siginfo(), DETERMINISTIC_SIG);
+      return;
+    }
     if (sig) {
       LOG(debug) << "  " << signal_name(sig) << " now pending";
       t->stash_sig();
@@ -1079,7 +1091,10 @@ void RecordSession::desched_state_changed(RecordTask* t) {
   /* The tracee has just finished sanity-checking the
    * aborted record, and won't touch the syscallbuf
    * during this (aborted) transaction again.  So now
-   * is a good time for us to reset the record counter. */
+   * is a good time for us to reset the record counter.
+   * If a deterministic signal stopped the advance, the
+   * tracee checks the record when the signal's handler
+   * returns. */
   t->delay_syscallbuf_reset_for_desched = false;
   // Run the syscallbuf exit hook. This ensures we'll be able to reset
   // the syscallbuf before trying to buffer another syscall.
@@ -1500,7 +1515,13 @@ void RecordSession::syscall_state_changed(RecordTask* t,
           t->ev().Syscall().is_restart = true;
         }
 
-        t->canonicalize_regs(syscall_arch);
+        // |t| is at a syscall exit, unless desched_state_changed() stopped it
+        // at a deterministic signal that the syscallbuf code raised (see
+        // advance_to_disarm_desched_syscall()). Then its registers are the
+        // ones the signal interrupted, so leave them as they are.
+        if (!t->stop_sig()) {
+          t->canonicalize_regs(syscall_arch);
+        }
 
         if (need_patch_retry) {
           LOG(debug) << "Retrying deferred syscall patching at " << orig_syscall_ip << " (current ip " << t->regs().ip() << ")";
@@ -1508,8 +1529,16 @@ void RecordSession::syscall_state_changed(RecordTask* t,
         }
       }
 
-      last_task_switchable = ALLOW_SWITCH;
       step_state->continue_type = DONT_CONTINUE;
+
+      if (t->stop_sig()) {
+        // desched_state_changed() stopped |t| at a deterministic signal that
+        // the syscallbuf code raised (see advance_to_disarm_desched_syscall()).
+        // Deliver it before switching to another task.
+        last_task_switchable = PREVENT_SWITCH;
+        return;
+      }
+      last_task_switchable = ALLOW_SWITCH;
 
       if (!is_in_privileged_syscall(t)) {
         maybe_trigger_emulated_ptrace_syscall_exit_stop(t);

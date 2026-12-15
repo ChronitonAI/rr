@@ -559,6 +559,20 @@ static void handle_desched_event(RecordTask* t) {
       LOG(debug) << " disabling breakpoints on untraced syscalls";
       continue;
     }
+    if (is_deterministic_signal(t) == DETERMINISTIC_SIG) {
+      // The syscallbuf code raised this signal, e.g. a SIGSEGV when it
+      // copies a buffer that the tracee passed to the buffered syscall, and
+      // resuming would raise it again. Stash it ahead of the signals that
+      // earlier iterations stashed and end the desched handling here; the
+      // signal is delivered next (see is_safe_to_deliver_signal()). If its
+      // handler returns here and the buffered syscall then blocks, the
+      // desched event fires again.
+      LOG(debug) << "  stashing deterministic " << signal_name(sig)
+                 << " raised in syscallbuf code";
+      t->stash_synthetic_sig(t->get_siginfo(), DETERMINISTIC_SIG);
+      t->push_event(Event::noop());
+      return;
+    }
     if (t->session().syscallbuf_desched_sig() == sig ||
         PerfCounters::TIME_SLICE_SIGNAL == sig || t->is_sig_ignored(sig)) {
       LOG(debug) << "  dropping ignored " << signal_name(sig);
