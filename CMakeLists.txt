@@ -1946,6 +1946,7 @@ set(TESTS_WITHOUT_PROGRAM
   dead_thread_target
   desched_ticks
   deliver_async_signal_during_syscalls
+  diversion_hbreak_refs
   env_newline
   exec_deleted
   exec_stop

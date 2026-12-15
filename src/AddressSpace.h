@@ -649,6 +649,12 @@ public:
   bool add_watchpoint(remote_ptr<void> addr, size_t num_bytes, WatchType type);
   void remove_watchpoint(remote_ptr<void> addr, size_t num_bytes,
                          WatchType type);
+  /**
+   * Whether remove_watchpoint() with these arguments has a watchpoint to
+   * remove.
+   */
+  bool has_watchpoint(remote_ptr<void> addr, size_t num_bytes,
+                      WatchType type) const;
   void remove_all_watchpoints();
   std::vector<WatchConfig> all_watchpoints() {
     return get_watchpoints_internal(ALL_WATCHPOINTS, UNALIGNED,

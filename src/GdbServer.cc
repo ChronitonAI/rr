@@ -695,15 +695,30 @@ void GdbServer::dispatch_debugger_request(Session& session,
         dbg->reply_watchpoint_request(false);
         return;
       }
+      // Diversions create no tasks, so each diversion task has a replay
+      // task.
       ReplayTask* replay_task =
           timeline_->current_session().find_task(target->tuid());
-      bool ok = timeline_->add_watchpoint(
-          replay_task, req.watch().addr, req.watch().kind,
-          watchpoint_type(req.type), breakpoint_condition(req));
-      if (ok && &session != &timeline_->current_session()) {
-        bool diversion_ok = target->vm()->add_watchpoint(
-            req.watch().addr, req.watch().kind, watchpoint_type(req.type));
-        ASSERT(target, diversion_ok);
+      remote_ptr<void> addr = req.watch().addr;
+      size_t num_bytes = req.watch().kind;
+      WatchType type = watchpoint_type(req.type);
+      // The debugger sets a watchpoint again to change its condition, and
+      // removes it once. So the diversion's address space gets no second
+      // reference to a watchpoint the timeline already has.
+      bool add_to_diversion = &session != &timeline_->current_session() &&
+          !(timeline_->has_watchpoint_at_address(replay_task, addr, num_bytes,
+                                                 type) &&
+            target->vm()->has_watchpoint(addr, num_bytes, type));
+      bool ok = true;
+      if (add_to_diversion) {
+        ok = target->vm()->add_watchpoint(addr, num_bytes, type);
+      }
+      if (ok) {
+        ok = timeline_->add_watchpoint(replay_task, addr, num_bytes, type,
+                                       breakpoint_condition(req));
+        if (!ok && add_to_diversion) {
+          target->vm()->remove_watchpoint(addr, num_bytes, type);
+        }
       }
       dbg->reply_watchpoint_request(ok);
       return;
@@ -732,11 +747,13 @@ void GdbServer::dispatch_debugger_request(Session& session,
       }
       ReplayTask* replay_task =
           timeline_->current_session().find_task(target->tuid());
-      timeline_->remove_watchpoint(replay_task, req.watch().addr,
-                                   req.watch().kind, watchpoint_type(req.type));
-      if (&session != &timeline_->current_session()) {
-        target->vm()->remove_watchpoint(req.watch().addr, req.watch().kind,
-                                        watchpoint_type(req.type));
+      remote_ptr<void> addr = req.watch().addr;
+      size_t num_bytes = req.watch().kind;
+      WatchType type = watchpoint_type(req.type);
+      timeline_->remove_watchpoint(replay_task, addr, num_bytes, type);
+      if (&session != &timeline_->current_session() &&
+          target->vm()->has_watchpoint(addr, num_bytes, type)) {
+        target->vm()->remove_watchpoint(addr, num_bytes, type);
       }
       dbg->reply_watchpoint_request(true);
       return;

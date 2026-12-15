@@ -1,0 +1,3 @@
+source `dirname $0`/util.sh
+record call_function$bitness
+debug_gdb_only diversion_hbreak_refs
