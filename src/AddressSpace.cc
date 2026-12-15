@@ -1224,6 +1224,13 @@ void AddressSpace::remove_watchpoint(remote_ptr<void> addr, size_t num_bytes,
   allocate_watchpoints();
 }
 
+bool AddressSpace::has_watchpoint(remote_ptr<void> addr, size_t num_bytes,
+                                  WatchType type) const {
+  auto it = watchpoints.find(range_for_watchpoint(addr, num_bytes));
+  int bits = access_bits_of(type);
+  return it != watchpoints.end() && (it->second.watched_bits() & bits) == bits;
+}
+
 bool AddressSpace::add_watchpoint(remote_ptr<void> addr, size_t num_bytes,
                                   WatchType type) {
   MemoryRange key = range_for_watchpoint(addr, num_bytes);
