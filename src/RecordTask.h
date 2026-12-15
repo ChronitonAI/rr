@@ -909,6 +909,10 @@ public:
   // prevent new signals from being delivered. `blocked_sigs_dirty`
   // is false and `blocked_sigs` contains the previous sigmask.
   bool stashed_signals_blocking_more_signals;
+  // The signals that will_resume_execution() blocked for
+  // stashed_signals_blocking_more_signals, on top of the tracee's own
+  // sigmask, when it last resumed the task.
+  sig_set_t sigs_blocked_for_stashed_signals;
   bool stashed_group_stop;
   bool break_at_syscallbuf_traced_syscalls;
   bool break_at_syscallbuf_untraced_syscalls;

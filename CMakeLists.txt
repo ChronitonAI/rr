@@ -1838,6 +1838,7 @@ set(TESTS_WITH_PROGRAM
   segv_in_syscallbuf
   segv_in_syscallbuf_desched
   segv_in_syscallbuf_race
+  segv_in_syscallbuf_stashed_signal
   setuid
   shared_map
   shared_persistent_file

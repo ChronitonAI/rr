@@ -44,6 +44,19 @@ static void restore_sighandler_if_not_default(RecordTask* t, int sig) {
   }
 }
 
+void restore_sighandler_reset_for_stashed_signals(RecordTask* t, int sig) {
+  // When the kernel forces a signal that is blocked or ignored (e.g. the
+  // SIGSEGV of a fault), it resets the signal's disposition to SIG_DFL and
+  // unblocks it. If only rr blocked the signal, for stashed signals (see
+  // RecordTask::will_resume_execution()), put back the tracee's disposition;
+  // RecordTask::did_wait() has already put back the tracee's sigmask. If the
+  // tracee ignores the signal, the reset stands, as it would without rr.
+  if ((t->sigs_blocked_for_stashed_signals & signal_bit(sig)) &&
+      !t->is_sig_ignored(sig)) {
+    restore_sighandler_if_not_default(t, sig);
+  }
+}
+
 /**
  * Restore the blocked-ness and sigaction for |sig| from |t|'s local
  * copy.
@@ -570,6 +583,7 @@ static void handle_desched_event(RecordTask* t) {
       LOG(debug) << "  stashing deterministic " << signal_name(sig)
                  << " raised in syscallbuf code";
       t->stash_synthetic_sig(t->get_siginfo(), DETERMINISTIC_SIG);
+      restore_sighandler_reset_for_stashed_signals(t, sig);
       t->push_event(Event::noop());
       return;
     }

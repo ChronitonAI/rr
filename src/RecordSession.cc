@@ -1058,6 +1058,7 @@ static void advance_to_disarm_desched_syscall(RecordTask* t) {
       LOG(debug) << "  " << signal_name(sig)
                  << " raised in syscallbuf code; stopping";
       t->stash_synthetic_sig(t->get_siginfo(), DETERMINISTIC_SIG);
+      restore_sighandler_reset_for_stashed_signals(t, sig);
       return;
     }
     if (sig) {
@@ -2219,6 +2220,9 @@ bool RecordSession::handle_signal_event(RecordTask* t, StepState* step_state) {
     // We don't want them to be reordered around other signals.
     // invalidate_sigmask() must not be called before we reach handle_signal!
     siginfo_t siginfo = t->get_siginfo();
+    if (deterministic) {
+      restore_sighandler_reset_for_stashed_signals(t, sig);
+    }
     switch (handle_signal(t, &siginfo, deterministic, signal_was_blocked)) {
       case SIGNAL_PTRACE_STOP:
         // Emulated ptrace-stop. Don't run the task again yet.

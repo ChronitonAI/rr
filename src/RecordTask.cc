@@ -194,6 +194,7 @@ RecordTask::RecordTask(RecordSession& session, pid_t _tid, uint32_t serial,
       tsc_mode(PR_TSC_ENABLE),
       cpuid_mode(1),
       stashed_signals_blocking_more_signals(false),
+      sigs_blocked_for_stashed_signals(0),
       stashed_group_stop(false),
       break_at_syscallbuf_traced_syscalls(false),
       break_at_syscallbuf_untraced_syscalls(false),
@@ -705,6 +706,7 @@ void RecordTask::will_resume_execution(ResumeRequest, WaitRequest,
   // accurate.
   get_sigmask();
 
+  sigs_blocked_for_stashed_signals = 0;
   if (stashed_signals_blocking_more_signals) {
     // A stashed signal we have already accepted for this task may
     // have a sigaction::sa_mask that would block the next signal to be
@@ -729,6 +731,7 @@ void RecordTask::will_resume_execution(ResumeRequest, WaitRequest,
                << "SYSCALLBUF_DESCHED_SIGNAL/TIME_SLICE_SIGNAL) while we "
                << "have a stashed signal";
     set_sigmask(sigset);
+    sigs_blocked_for_stashed_signals = sigset & ~get_sigmask();
   }
 
   // RESUME_NO_TICKS means that tracee code is not going to run so there's no

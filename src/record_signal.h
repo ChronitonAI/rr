@@ -17,6 +17,11 @@ void disarm_desched_event(RecordTask* t);
 void arm_desched_event(RecordTask* t);
 bool desched_event_armed(RecordTask *t);
 bool handle_syscallbuf_breakpoint(RecordTask* t);
+/**
+ * |t| is at the stop for the deterministic signal |sig|. If rr blocked |sig|
+ * while |t| ran, the kernel reset its disposition; restore |t|'s own.
+ */
+void restore_sighandler_reset_for_stashed_signals(RecordTask* t, int sig);
 
 enum SignalBlocked { SIG_UNBLOCKED = 0, SIG_BLOCKED = 1 };
 enum SignalHandled { SIGNAL_HANDLED, SIGNAL_PTRACE_STOP, DEFER_SIGNAL };
