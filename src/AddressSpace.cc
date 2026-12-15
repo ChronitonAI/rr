@@ -2052,15 +2052,16 @@ AddressSpace::AddressSpace(Session* session, const AddressSpace& o,
   for (auto& it : o.breakpoints) {
     breakpoints.insert(make_pair(it.first, it.second));
   }
-  for (auto& it : o.watchpoints) {
-    watchpoints.insert(make_pair(it.first, it.second));
-  }
   if (session != o.session()) {
     // Cloning into a new session means we're checkpointing.
     first_run_event_ = o.first_run_event_;
+    // Task::clone programs these into the new session's tasks.
+    watchpoints = o.watchpoints;
   }
-  // cloned tasks will automatically get cloned debug registers and
-  // cloned address-space memory, so we don't need to do any more work here.
+  // A forked task's address space starts without watchpoints: the kernel
+  // gives the new task no debug registers.
+  // Cloned tasks get cloned address-space memory, so we don't need to do any
+  // more work here.
 }
 
 bool AddressSpace::post_vm_clone(Task* t) {
