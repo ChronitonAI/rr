@@ -302,7 +302,6 @@ template <typename Arch> static void prepare_clone(ReplayTask* t) {
     // refcounts) across a non-VM-sharing clone, but for
     // now we never want to do this.
     new_task->vm()->remove_all_breakpoints();
-    new_task->vm()->remove_all_watchpoints();
 
     AutoRemoteSyscalls remote(new_task);
     for (const auto& m : t->vm()->maps()) {

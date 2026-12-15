@@ -1100,6 +1100,7 @@ set(BASIC_TESTS
   x86/arch_prctl_xstate
   async_segv_ignored
   async_signal_jit
+  async_signal_jit_fork
   at_threadexit
   bad_ip
   x86/bad_ip2
@@ -1906,6 +1907,7 @@ set(TESTS_WITH_PROGRAM
 #
 # Alphabetical, please.
 set(TESTS_WITHOUT_PROGRAM
+  async_signal_jit_fork_watch
   async_signal_syscalls_100
   async_signal_syscalls_1000
   bad_breakpoint

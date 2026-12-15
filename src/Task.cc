@@ -2908,19 +2908,12 @@ Task* Task::clone(CloneReason reason, int flags, remote_ptr<void> stack,
 
   t->post_vm_clone(reason, flags, this);
 
-  // Copy debug register values. We assume the kernel will either copy debug
-  // registers into the new task, or the debug registers will be unset
-  // in the new task. If we have no HW watchpoints then debug registers
-  // will definitely be unset in the new task so there is nothing to do.
-  if (!current_hardware_watchpoints.empty()) {
-    // Copy debug register settings into the new task so we're in a known state.
-    bool ret = set_debug_regs_internal(t, current_hardware_watchpoints);
-    if (!ret) {
-      LOG(warn) << "Failed to initialize new task's debug registers; "
-                << "this should always work since we were able to set them in the old task, "
-                << "but the new task might have been killed";
-    }
-    t->current_hardware_watchpoints = current_hardware_watchpoints;
+  // The kernel gives a new task no debug registers, so its
+  // current_hardware_watchpoints starts empty. A tracee's new task gets its
+  // address space's watchpoints in resume_execution(), before it first runs.
+  // A session clone's task gets them now.
+  if (reason != TRACEE_CLONE) {
+    t->set_debug_regs(t->vm()->get_hw_watchpoints());
   }
 
   return t;
