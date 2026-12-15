@@ -1729,6 +1729,7 @@ set(TESTS_WITH_PROGRAM
   detach_terminal
   dev_tty
   disable_rrcalls
+  diversion_breakpoint_refs
   x86/diversion_rdtsc
   diversion_sigtrap
   diversion_syscall

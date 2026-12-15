@@ -677,12 +677,22 @@ void GdbServer::dispatch_debugger_request(Session& session,
       }
       ReplayTask* replay_task =
           timeline_->current_session().find_task(target->tuid());
-      bool ok = timeline_->add_breakpoint(replay_task, req.watch().addr,
-                                        breakpoint_condition(req));
-      if (ok && &session != &timeline_->current_session()) {
-        bool diversion_ok =
-            target->vm()->add_breakpoint(req.watch().addr, BKPT_USER);
-        ASSERT(target, diversion_ok);
+      remote_code_ptr addr = req.watch().addr;
+      // The debugger sets a breakpoint again to change its condition, and
+      // removes it once. So the diversion's address space gets no second
+      // reference to a breakpoint the timeline already has.
+      bool add_to_diversion = &session != &timeline_->current_session() &&
+          !(timeline_->has_breakpoint_at_address(replay_task, addr) &&
+            target->vm()->get_breakpoint_type_at_addr(addr) == BKPT_USER);
+      // A diversion may have unmapped memory that the timeline still has.
+      bool ok = !add_to_diversion ||
+          target->vm()->add_breakpoint(addr, BKPT_USER);
+      if (ok) {
+        ok = timeline_->add_breakpoint(replay_task, addr,
+                                       breakpoint_condition(req));
+        if (!ok && add_to_diversion) {
+          target->vm()->remove_breakpoint(addr, BKPT_USER);
+        }
       }
       dbg->reply_watchpoint_request(ok);
       return;
@@ -715,9 +725,11 @@ void GdbServer::dispatch_debugger_request(Session& session,
       }
       ReplayTask* replay_task =
           timeline_->current_session().find_task(target->tuid());
-      timeline_->remove_breakpoint(replay_task, req.watch().addr);
-      if (&session != &timeline_->current_session()) {
-        target->vm()->remove_breakpoint(req.watch().addr, BKPT_USER);
+      remote_code_ptr addr = req.watch().addr;
+      timeline_->remove_breakpoint(replay_task, addr);
+      if (&session != &timeline_->current_session() &&
+          target->vm()->get_breakpoint_type_at_addr(addr) == BKPT_USER) {
+        target->vm()->remove_breakpoint(addr, BKPT_USER);
       }
       dbg->reply_watchpoint_request(true);
       return;
