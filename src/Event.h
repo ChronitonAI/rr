@@ -111,6 +111,22 @@ struct DeschedEvent {
 };
 
 /**
+ * A range of an extended jump patch whose instructions do what instructions
+ * of the patched code region did, with the same register and stack state.
+ * The address |offset + i| of the patch corresponds to
+ * |patched_code_addr + i|, unless |same_addr| is set: then every address of
+ * the range corresponds to |patched_code_addr| (instructions with no
+ * counterpart that don't change any state the patched code can see, like
+ * the jump back to the end of the patched code region).
+ */
+struct PatchStubPcRange {
+  uint32_t offset = 0;
+  uint32_t length = 0;
+  remote_ptr<uint8_t> patched_code_addr;
+  bool same_addr = false;
+};
+
+/**
  * An extended jump patch created by a patch event: rr replaced the
  * instructions of the patched code region with a jump to the stub at
  * |start|, which calls the syscall hook, and execution continues at the end
@@ -126,6 +142,23 @@ struct PatchStub {
   // The region's bytes before and after rr patched it.
   std::vector<uint8_t> original_code;
   std::vector<uint8_t> patched_code;
+  // The parts of the stub that do what the patched code did. While a thread
+  // is in one of them, debuggers are shown the corresponding pc in the
+  // patched code region.
+  std::vector<PatchStubPcRange> pc_ranges;
+
+  /**
+   * If |ip| is in one of the pc ranges, return the corresponding address in
+   * the patched code region, and set |*same_addr| to that range's
+   * |same_addr|. Otherwise return null.
+   */
+  remote_code_ptr patched_code_ip(remote_code_ptr ip,
+                                  bool* same_addr = nullptr) const;
+  /**
+   * If |addr| corresponds to an address of a pc range that isn't
+   * |same_addr|, return that address. Otherwise return null.
+   */
+  remote_code_ptr stub_ip(remote_code_ptr addr) const;
 };
 
 struct PatchSyscallEvent {

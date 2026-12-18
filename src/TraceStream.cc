@@ -478,6 +478,14 @@ void TraceWriter::write_frame(RecordTask* t, const Event& ev,
                                        stub.original_code.size()));
         s.setPatchedCode(Data::Reader(stub.patched_code.data(),
                                       stub.patched_code.size()));
+        auto ranges = s.initPcRanges(stub.pc_ranges.size());
+        for (size_t i = 0; i < stub.pc_ranges.size(); ++i) {
+          const PatchStubPcRange& r = stub.pc_ranges[i];
+          ranges[i].setOffset(r.offset);
+          ranges[i].setLength(r.length);
+          ranges[i].setPatchedCodeAddr(r.patched_code_addr.as_int());
+          ranges[i].setSameAddr(r.same_addr);
+        }
       }
       break;
     case EV_SYSCALLBUF_ABORT_COMMIT:
@@ -786,6 +794,14 @@ TraceFrame TraceReader::read_frame(FrameTime skip_before) {
     stub.original_code.assign(original.begin(), original.end());
     auto patched = s.getPatchedCode();
     stub.patched_code.assign(patched.begin(), patched.end());
+    for (auto r : s.getPcRanges()) {
+      PatchStubPcRange range;
+      range.offset = r.getOffset();
+      range.length = r.getLength();
+      range.patched_code_addr = r.getPatchedCodeAddr();
+      range.same_addr = r.getSameAddr();
+      stub.pc_ranges.push_back(range);
+    }
     ret.ev.PatchSyscall().stubs.push_back(std::move(stub));
   }
 

@@ -109,6 +109,11 @@ int main(void) {
     ret = patched_syscall(SYS_getpid);
     test_assert(ret == getpid());
   }
+  /* The syscallbuf buffers getpid, but bails out of sched_yield, which then
+     runs at the extended jump patch's syscall instruction and the copies of
+     the instructions after it. */
+  breakpoint();
+  test_assert(patched_syscall(SYS_sched_yield) == 0);
   atomic_puts("EXIT-SUCCESS");
   return 0;
 }

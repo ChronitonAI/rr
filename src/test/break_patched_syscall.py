@@ -5,8 +5,9 @@ import re
 # stepi_patched_syscall.c). At the syscall instruction, where the patched
 # code jumps to its extended jump patch, a breakpoint works and the code
 # reads as unpatched. After the syscall instruction, a breakpoint
-# instruction would break the jump; rr must not write one there, even for a
-# breakpoint set before the code was patched.
+# instruction would break the jump, even for a breakpoint set before the
+# code was patched; rr puts the breakpoint into the extended jump patch's
+# copy of the instruction instead.
 
 def read_address(name):
     send_debugger(f'p/x (unsigned long){name}',
@@ -45,27 +46,6 @@ if expect_list([re.compile(r'Breakpoint %d, |stop reason = breakpoint %d\.' %
     failed('replay failed after the code was patched')
 expect_debugger(r'\(rr\)')
 
-if inside:
-    if debugger_type == 'GDB':
-        # gdb reinserts its breakpoints when it resumes. rr refuses this
-        # one now.
-        cont()
-        if expect_list([re.compile(f'Cannot insert breakpoint {inside_bp}'),
-                        re.compile(r'Breakpoint \d+, ')]) == 1:
-            failed('a breakpoint inside patched code was inserted')
-        expect_gdb(r'\(rr\)')
-        send_gdb(f'delete {inside_bp}')
-        expect_gdb(r'\(rr\)')
-    else:
-        # LLDB keeps its breakpoints inserted. Setting it again is refused.
-        send_lldb(f'breakpoint delete {inside_bp}')
-        expect_debugger(r'\(rr\)')
-        send_lldb(f'breakpoint set -a {next_insn:#x}')
-        if expect_list([re.compile(r'(?i)failed to set breakpoint site|error sending the breakpoint request'),
-                        re.compile(r'\(rr\)')]) == 1:
-            failed('a breakpoint inside patched code was inserted')
-        expect_debugger(r'\(rr\)')
-
 syscall_bp = break_at(syscall_insn)
 cont()
 expect_breakpoint_stop(syscall_bp)
@@ -75,10 +55,32 @@ if expect_list([re.compile(r':\s+(syscall|int\s+\$0x80|svc)\b|: 0x0f 0x05|: 0xcd
                 re.compile(r'\(rr\)')]) == 1:
     failed('the patched syscall instruction reads as patched code')
 expect_debugger(r'\(rr\)')
-
 send_debugger(f'delete {breakpoint} {syscall_bp}',
               f'breakpoint delete {breakpoint} {syscall_bp}')
 expect_debugger(r'\(rr\)')
+
+if inside:
+    if debugger_type == 'LLDB':
+        # LLDB doesn't reinsert its breakpoints; set it again now that the
+        # code is patched.
+        send_lldb(f'breakpoint delete {inside_bp}')
+        expect_debugger(r'\(rr\)')
+        inside_bp = break_at(next_insn)
+    # rr puts the breakpoint into the extended jump patch's copy of the
+    # instruction, which runs when the syscallbuf bails out: in the last
+    # call, sched_yield.
+    cont()
+    if expect_list([re.compile(r'Breakpoint %d, |stop reason = breakpoint %d\.' %
+                               (inside_bp, inside_bp)),
+                    re.compile(r'EXIT-SUCCESS')]) == 1:
+        failed('the breakpoint after the syscall instruction didn\'t hit')
+    expect_debugger(r'\(rr\)')
+    send_debugger('p/x $pc', 'register read pc')
+    expect_debugger(r'= (0x[0-9a-f]+)')
+    if int(last_match().group(1), 16) != next_insn:
+        failed('stopped at %s, not %#x' % (last_match().group(1), next_insn))
+    expect_debugger(r'\(rr\)')
+
 cont()
 expect_debugger('EXIT-SUCCESS')
 

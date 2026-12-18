@@ -785,6 +785,18 @@ public:
    */
   const PatchStub* patch_stub_returning_to(Task* t, remote_code_ptr addr);
   /**
+   * If |ip| is in a pc range of a recorded patch's stub (see PatchStub),
+   * return the corresponding address in the patched code region, and set
+   * |*same_addr| to that range's |same_addr|. Otherwise return null.
+   */
+  remote_code_ptr patched_code_ip_for_stub_ip(Task* t, remote_code_ptr ip,
+                                              bool* same_addr = nullptr);
+  /**
+   * If |addr| is in a recorded patch's patched code region and corresponds
+   * to an address in its stub (that isn't |same_addr|), return that address.
+   */
+  remote_code_ptr stub_ip_for_patched_code_ip(Task* t, remote_code_ptr addr);
+  /**
    * In |buf|, which holds |length| bytes of memory at |addr|, replace the
    * bytes of recorded patches' patched code regions with the bytes they had
    * before rr patched them.

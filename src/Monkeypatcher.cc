@@ -722,6 +722,41 @@ static bool build_x86_extended_jump_stub(
   return true;
 }
 
+/**
+ * Add the pc ranges of |ps|'s extended jump patch to its description |stub|
+ * (see PatchStub): the ranges where patched_code_ip_for_stub_ip finds a
+ * patched code address, which signal frames show the application. Debug
+ * builds check that both agree on every byte of the patch.
+ */
+static void describe_patch_stub_pc_ranges(
+    Monkeypatcher& patcher, Task* t, const Monkeypatcher::patched_syscall& ps,
+    PatchStub* stub) {
+  remote_ptr<uint8_t> syscall_addr = ps.patch_addr + ps.syscall_offset;
+  if (ps.safe_prefix) {
+    // Nothing has happened yet: the syscall instruction.
+    stub->pc_ranges.push_back({ 0, ps.safe_prefix, syscall_addr, true });
+  }
+  // The safe suffix: the syscall (or trapping) instruction and copies of the
+  // instructions following it in the patched code region, then the jump back
+  // to the end of the patched code region (with padding and data).
+  uint32_t suffix = ps.size - ps.safe_suffix;
+  uint32_t copied_size = ps.patch_region_size - ps.syscall_offset;
+  stub->pc_ranges.push_back({ suffix, copied_size, syscall_addr, false });
+  stub->pc_ranges.push_back({ suffix + copied_size,
+                              uint32_t(ps.safe_suffix - copied_size),
+                              stub->return_addr, true });
+#ifdef DEBUG
+  for (uint32_t i = 0; i < ps.size; ++i) {
+    remote_code_ptr ip((ps.stub_addr + i).as_int());
+    DEBUG_ASSERT(stub->patched_code_ip(ip) ==
+                 patcher.patched_code_ip_for_stub_ip(t, ip));
+  }
+#else
+  (void)patcher;
+  (void)t;
+#endif
+}
+
 static void add_patched_syscall(Monkeypatcher& patcher,
                                 const Monkeypatcher::patched_syscall& ps) {
   size_t index = patcher.syscall_stub_list.size();
@@ -855,6 +890,7 @@ static bool patch_syscall_with_hook_x86ish(Monkeypatcher& patcher,
   PatchStub patch_stub = describe_patch_stub(
       t, extended_jump_start, extended_jump_size, jump_patch_start,
       return_addr, jump_patch.data(), jump_patch.size());
+  describe_patch_stub_pc_ranges(patcher, t, ps, &patch_stub);
   bool ok = true;
   write_and_record_bytes(t, jump_patch_start, jump_patch.size(), jump_patch.data(), &ok);
   if (!ok) {
@@ -957,6 +993,7 @@ bool patch_syscall_with_hook_arch<ARM64Arch>(Monkeypatcher& patcher,
   PatchStub patch_stub =
       describe_patch_stub(t, extended_jump_start, total_patch_size, svc_ip,
                           svc_ip + 4, &b_inst, sizeof(b_inst));
+  describe_patch_stub_pc_ranges(patcher, t, ps, &patch_stub);
   bool ok = true;
   write_and_record_bytes(t, svc_ip, 4, &b_inst, &ok);
   if (!ok) {

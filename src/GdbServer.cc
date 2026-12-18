@@ -112,6 +112,22 @@ static bool set_reg(Task* target, const GdbServerRegisterValue& reg) {
 
   Registers regs = target->regs();
   if (regs.write_register(reg.name, reg.value, reg.size)) {
+    if (regs.ip() != target->regs().ip()) {
+      // The debugger may be writing back the pc we showed it, or setting a
+      // pc in patched code, which really runs in its extended jump patch.
+      if (regs.ip() == GdbServer::debugger_regs(target).ip()) {
+        regs.set_ip(target->regs().ip());
+      } else {
+        remote_code_ptr stub_ip =
+            target->vm()->stub_ip_for_patched_code_ip(target, regs.ip());
+        if (!stub_ip.is_null()) {
+          regs.set_ip(stub_ip);
+        } else if (target->vm()->is_inside_patched_code(target, regs.ip())) {
+          LOG(warn) << "Setting pc to " << regs.ip()
+                    << ", in patched code with no equivalent";
+        }
+      }
+    }
     target->set_regs(regs);
     return true;
   }
@@ -126,6 +142,20 @@ static bool set_reg(Task* target, const GdbServerRegisterValue& reg) {
 
   LOG(warn) << "Unhandled register name " << reg.name;
   return false;
+}
+
+Registers GdbServer::debugger_regs(Task* t, const Registers& regs) {
+  remote_code_ptr ip = t->vm()->patched_code_ip_for_stub_ip(t, regs.ip());
+  if (ip.is_null()) {
+    return regs;
+  }
+  Registers r = regs;
+  r.set_ip(ip);
+  return r;
+}
+
+Registers GdbServer::debugger_regs(Task* t) {
+  return debugger_regs(t, t->regs());
 }
 
 /**
@@ -266,6 +296,60 @@ static bool search_memory(Task* t, const MemoryRange& where,
   return false;
 }
 
+/**
+ * Where to put (|insert|) or find a breakpoint that the debugger wants at
+ * |addr|. In patched code after its first byte (the jump to its extended
+ * jump patch), that's the instruction of the stub that does what the
+ * instruction at |addr| did, if any: threads only run that code there, and
+ * a breakpoint instruction in the patched code would break the jump.
+ * Returns null if there's no such instruction. Breakpoints stay where they
+ * were put, even if the code is patched or unpatched later.
+ */
+remote_code_ptr GdbServer::breakpoint_addr(Task* t, remote_code_ptr addr,
+                                           bool insert) {
+  auto key = make_pair(t->vm()->uid(), addr);
+  if (!insert) {
+    auto it = moved_breakpoints.find(key);
+    if (it == moved_breakpoints.end()) {
+      return addr;
+    }
+    remote_code_ptr ret = it->second;
+    moved_breakpoints.erase(it);
+    return ret;
+  }
+  if (!t->vm()->is_inside_patched_code(t, addr)) {
+    return addr;
+  }
+  remote_code_ptr stub_ip = t->vm()->stub_ip_for_patched_code_ip(t, addr);
+  LOG(debug) << "Breakpoint at " << addr << " in patched code goes to "
+             << stub_ip;
+  if (!stub_ip.is_null()) {
+    moved_breakpoints[key] = stub_ip;
+  }
+  return stub_ip;
+}
+
+/**
+ * True if |t| is at |ip| in instructions of an extended jump patch that have
+ * no counterpart in the patched code (padding, the jump back), which the
+ * debugger sees as the instruction they lead to.
+ */
+static bool in_same_addr_patch_code(Task* t, remote_code_ptr ip) {
+  bool same_addr = false;
+  return !t->vm()->patched_code_ip_for_stub_ip(t, ip, &same_addr).is_null() &&
+         same_addr;
+}
+
+/**
+ * True if |ip| is in a part of an extended jump patch's stub that the
+ * debugger doesn't see as patched code (the stack switch, the hook call and
+ * the stack restore).
+ */
+static bool in_hidden_patch_code(Task* t, remote_code_ptr ip) {
+  return t->vm()->patch_stub_containing(t, ip) &&
+         t->vm()->patched_code_ip_for_stub_ip(t, ip).is_null();
+}
+
 static bool only_singlestep_complete(const ReplayResult& result) {
   const BreakStatus& b = result.break_status;
   return result.status == REPLAY_CONTINUE && b.singlestep_complete &&
@@ -274,18 +358,20 @@ static bool only_singlestep_complete(const ReplayResult& result) {
 }
 
 /**
- * If a reverse single-step of |t| from |from| to |to| went back into code
- * that runs in place of patched code (see AddressSpace::add_patch_stub):
- * into an extended jump patch's stub, or from the end of the patched code
- * region back into the syscall hook in librrpreload, which jumps there,
- * return that patch.
+ * If a reverse single-step of |t| from |from| (the pc the debugger saw) to
+ * |to| went back into code that runs in place of patched code (see
+ * AddressSpace::add_patch_stub) and that the debugger doesn't see as
+ * patched code: into the hidden part of an extended jump patch's stub, or
+ * from the end of the patched code region back into the syscall hook in
+ * librrpreload, which jumps there, return that patch.
  */
 static const PatchStub* reverse_stepped_into_patch(Task* t,
                                                    remote_code_ptr from,
                                                    remote_code_ptr to) {
   const PatchStub* stub = t->vm()->patch_stub_containing(t, to);
   if (stub) {
-    return stub;
+    return t->vm()->patched_code_ip_for_stub_ip(t, to).is_null() ? stub
+                                                                 : nullptr;
   }
   stub = t->vm()->patch_stub_returning_to(t, from);
   remote_ptr<void> p = to.to_data_ptr<void>();
@@ -326,21 +412,38 @@ static Task* is_in_exec(ReplayTimeline* timeline);
 bool GdbServer::step_over_patch(ReplayTask* t, ReplayResult* result) {
   const PatchStub* stub = t->vm()->patch_stub_at(t, t->ip());
   if (!stub) {
-    stub = t->vm()->patch_stub_containing(t, t->ip());
-    if (!stub) {
+    if (!in_hidden_patch_code(t, t->ip())) {
       return false;
     }
+    stub = t->vm()->patch_stub_containing(t, t->ip());
   }
-  remote_code_ptr target(stub->return_addr.as_int());
+  // The end of the patched code region, and the stub's syscall instruction,
+  // which the syscallbuf's bail path returns to.
+  vector<remote_code_ptr> targets;
+  for (const auto& r : stub->pc_ranges) {
+    if (!r.same_addr) {
+      targets.push_back(remote_code_ptr((stub->start + r.offset).as_int()));
+    }
+  }
+  targets.push_back(remote_code_ptr(stub->return_addr.as_int()));
   TaskUid tuid = t->tuid();
   AddressSpaceUid auid = t->vm()->uid();
-  auto cond = new OnlyTaskCondition(tuid);
-  if (!timeline_->add_private_breakpoint(
-          t, target, unique_ptr<BreakpointCondition>(cond))) {
+  vector<pair<remote_code_ptr, const BreakpointCondition*>> bps;
+  for (auto addr : targets) {
+    auto cond = new OnlyTaskCondition(tuid);
+    if (timeline_->add_private_breakpoint(
+            t, addr, unique_ptr<BreakpointCondition>(cond))) {
+      bps.push_back(make_pair(addr, cond));
+    }
+  }
+  if (bps.size() != targets.size()) {
+    for (auto& bp : bps) {
+      timeline_->remove_private_breakpoint(auid, bp.first, bp.second);
+    }
     return false;
   }
   LOG(debug) << "Stepping " << tuid.tid() << " from " << t->ip()
-             << " over the extended jump patch to " << target;
+             << " over the extended jump patch";
   bool done = false;
   while (true) {
     *result = timeline_->replay_step_forward(RUN_CONTINUE);
@@ -350,7 +453,8 @@ bool GdbServer::step_over_patch(ReplayTask* t, ReplayResult* result) {
     BreakStatus& b = result->break_status;
     Task* bt = b.task();
     if (bt && bt->tuid() == tuid && b.breakpoint_hit &&
-        b.watchpoints_hit.empty() && !b.signal && bt->ip() == target) {
+        b.watchpoints_hit.empty() && !b.signal &&
+        find(targets.begin(), targets.end(), bt->ip()) != targets.end()) {
       done = true;
       break;
     }
@@ -365,16 +469,58 @@ bool GdbServer::step_over_patch(ReplayTask* t, ReplayResult* result) {
       break;
     }
   }
-  timeline_->remove_private_breakpoint(auid, target, cond);
+  for (auto& bp : bps) {
+    timeline_->remove_private_breakpoint(auid, bp.first, bp.second);
+  }
   if (done) {
     // Report the end of the step, and a breakpoint hit if the debugger has
     // a breakpoint there too.
     ReplayTask* rt = timeline_->current_session().find_task(tuid);
     result->break_status.singlestep_complete = true;
     result->break_status.breakpoint_hit =
-        rt && timeline_->has_breakpoint_at_address(rt, target);
+        rt && timeline_->has_breakpoint_at_address(rt, rt->ip());
   }
   return true;
+}
+
+/**
+ * Single-step the current task forward by one instruction as the debugger
+ * sees it (see AddressSpace::add_patch_stub): first silently run it
+ * through extended jump patch instructions that it sees as the instruction
+ * they lead to, then step that instruction, stepping over the whole patch
+ * if it's the jump to it.
+ */
+void GdbServer::single_step_forward(ReplayResult* result) {
+  ReplayTask* t = require_timeline_current_task();
+  for (int i = 0; i < 16 && in_same_addr_patch_code(t, t->ip()); ++i) {
+    *result = timeline_->replay_step_forward(RUN_SINGLESTEP);
+    if (!only_singlestep_complete(*result) ||
+        result->break_status.task() != t ||
+        timeline_->current_session().current_task() != t) {
+      return;
+    }
+  }
+  remote_code_ptr before = debugger_regs(t).ip();
+  if (!step_over_patch(t, result)) {
+    *result = timeline_->replay_step_forward(RUN_SINGLESTEP);
+    return;
+  }
+  if (only_singlestep_complete(*result) && result->break_status.task() == t &&
+      timeline_->current_session().current_task() == t &&
+      debugger_regs(t).ip() == before) {
+    // The syscallbuf bailed out and |t| is at the syscall instruction of the
+    // stub, which the debugger sees as the one it was at. Step that too.
+    // Replay can take more than one step to complete a single-step over a
+    // syscall.
+    for (int i = 0; i < 16; ++i) {
+      *result = timeline_->replay_step_forward(RUN_SINGLESTEP);
+      if (result->status != REPLAY_CONTINUE ||
+          result->break_status.any_break() ||
+          timeline_->current_session().current_task() != t) {
+        break;
+      }
+    }
+  }
 }
 
 /**
@@ -384,7 +530,8 @@ bool GdbServer::step_over_patch(ReplayTask* t, ReplayResult* result) {
  * jump at |patch_addr|, the start of the patched code region.
  */
 void GdbServer::reverse_step_out_of_patch(
-    ReplayTask* t, remote_code_ptr patch_addr, ReplayResult* result,
+    ReplayTask* t, remote_code_ptr patch_addr, remote_code_ptr from,
+    ReplayResult* result,
     const std::function<bool(ReplayTask* t, const BreakStatus&)>& stop_filter,
     const std::function<bool()>& interrupt_check) {
   TaskUid tuid = t->tuid();
@@ -413,11 +560,29 @@ void GdbServer::reverse_step_out_of_patch(
     // We didn't find the jump. ReplayTimeline doesn't apply breakpoints in
     // address spaces that it creates while it replays forward from a
     // checkpoint (e.g. if the debugger attached after an exec, with
-    // rr replay -p). Stay where the single-step went.
+    // rr replay -p). Go back to where the single-step went. If the step
+    // was back over the stub's syscall instruction (rr doesn't stop between
+    // that and the stack restore before it), step forward to that
+    // instruction.
     LOG(debug) << "Didn't find the jump to the extended jump patch";
     timeline_->seek_to_mark(stepped_to);
     *result = stepped_result;
     // The seeks replaced the session's tasks.
+    result->break_status.task_context =
+        TaskContext(timeline_->current_session().find_task(tuid));
+    ReplayTask* rt = timeline_->current_session().find_task(tuid);
+    if (!rt || timeline_->current_session().current_task() != rt) {
+      return;
+    }
+    ReplayResult forward = timeline_->replay_step_forward(RUN_SINGLESTEP);
+    rt = timeline_->current_session().find_task(tuid);
+    if (only_singlestep_complete(forward) && rt &&
+        !rt->vm()->patched_code_ip_for_stub_ip(rt, rt->ip()).is_null() &&
+        debugger_regs(rt).ip() != from) {
+      *result = forward;
+      return;
+    }
+    timeline_->seek_to_mark(stepped_to);
     result->break_status.task_context =
         TaskContext(timeline_->current_session().find_task(tuid));
   }
@@ -443,7 +608,10 @@ void GdbServer::maybe_intercept_mem_request(Task* target, const GdbRequest& req,
   size_t size = word_size(target->arch());
   if (target->regs().sp().as_int() >= req.mem_.addr &&
       target->regs().sp().as_int() + size <= req.mem_.addr + result->size() &&
-      is_in_patch_stubs(target, target->ip())) {
+      is_in_patch_stubs(target, target->ip()) &&
+      // Unless we show the debugger the corresponding pc in patched code,
+      // which it has unwind info for.
+      debugger_regs(target).ip() == target->ip()) {
     memset(result->data() + target->regs().sp().as_int() - req.mem_.addr, 0,
            size);
   }
@@ -454,7 +622,7 @@ static vector<GdbServerConnection::ThreadInfo> thread_info(const Session& sessio
   for (auto& kv : session.tasks()) {
     threads.push_back({
       extended_task_id(kv.second),
-      kv.second->regs().ip().register_value()
+      GdbServer::debugger_regs(kv.second).ip().register_value()
     });
   }
   return threads;
@@ -790,12 +958,14 @@ void GdbServer::dispatch_debugger_request(Session& session,
     }
     case DREQ_GET_REG: {
       GdbServerRegisterValue reg =
-          get_reg(target->regs(), *target->extra_regs_fallible(), req.reg().name);
+          get_reg(debugger_regs(target), *target->extra_regs_fallible(),
+                  req.reg().name);
       dbg->reply_get_reg(reg);
       return;
     }
     case DREQ_GET_REGS: {
-      dispatch_regs_request(target->regs(), *target->extra_regs_fallible());
+      dispatch_regs_request(debugger_regs(target),
+                            *target->extra_regs_fallible());
       return;
     }
     case DREQ_SET_REG: {
@@ -836,16 +1006,12 @@ void GdbServer::dispatch_debugger_request(Session& session,
       }
       ReplayTask* replay_task =
           timeline_->current_session().find_task(target->tuid());
-      // While code is patched, nothing executes it after its first byte
-      // (the jump to its extended jump patch), and a breakpoint instruction
-      // there would break the jump.
-      bool ok =
-          !target->vm()->is_inside_patched_code(target, req.watch().addr) &&
-          timeline_->add_breakpoint(replay_task, req.watch().addr,
-                                    breakpoint_condition(req));
+      remote_code_ptr addr = breakpoint_addr(target, req.watch().addr, true);
+      bool ok = !addr.is_null() &&
+                timeline_->add_breakpoint(replay_task, addr,
+                                          breakpoint_condition(req));
       if (ok && &session != &timeline_->current_session()) {
-        bool diversion_ok =
-            target->vm()->add_breakpoint(req.watch().addr, BKPT_USER);
+        bool diversion_ok = target->vm()->add_breakpoint(addr, BKPT_USER);
         ASSERT(target, diversion_ok);
       }
       dbg->reply_watchpoint_request(ok);
@@ -861,18 +1027,18 @@ void GdbServer::dispatch_debugger_request(Session& session,
       }
       ReplayTask* replay_task =
           timeline_->current_session().find_task(target->tuid());
-      // A hardware breakpoint there would never hit either.
-      bool ok =
-          !(req.type == DREQ_SET_HW_BREAK &&
-            target->vm()->is_inside_patched_code(
-                target, remote_code_ptr(req.watch().addr))) &&
-          timeline_->add_watchpoint(replay_task, req.watch().addr,
-                                    req.watch().kind,
-                                    watchpoint_type(req.type),
-                                    breakpoint_condition(req));
+      remote_ptr<void> addr = req.watch().addr;
+      if (req.type == DREQ_SET_HW_BREAK) {
+        addr = breakpoint_addr(target, remote_code_ptr(addr.as_int()), true)
+                   .to_data_ptr<void>();
+      }
+      bool ok = !addr.is_null() &&
+                timeline_->add_watchpoint(replay_task, addr, req.watch().kind,
+                                          watchpoint_type(req.type),
+                                          breakpoint_condition(req));
       if (ok && &session != &timeline_->current_session()) {
         bool diversion_ok = target->vm()->add_watchpoint(
-            req.watch().addr, req.watch().kind, watchpoint_type(req.type));
+            addr, req.watch().kind, watchpoint_type(req.type));
         ASSERT(target, diversion_ok);
       }
       dbg->reply_watchpoint_request(ok);
@@ -885,9 +1051,12 @@ void GdbServer::dispatch_debugger_request(Session& session,
       }
       ReplayTask* replay_task =
           timeline_->current_session().find_task(target->tuid());
-      timeline_->remove_breakpoint(replay_task, req.watch().addr);
-      if (&session != &timeline_->current_session()) {
-        target->vm()->remove_breakpoint(req.watch().addr, BKPT_USER);
+      remote_code_ptr addr = breakpoint_addr(target, req.watch().addr, false);
+      if (timeline_->has_breakpoint_at_address(replay_task, addr)) {
+        timeline_->remove_breakpoint(replay_task, addr);
+        if (&session != &timeline_->current_session()) {
+          target->vm()->remove_breakpoint(addr, BKPT_USER);
+        }
       }
       dbg->reply_watchpoint_request(true);
       return;
@@ -902,11 +1071,18 @@ void GdbServer::dispatch_debugger_request(Session& session,
       }
       ReplayTask* replay_task =
           timeline_->current_session().find_task(target->tuid());
-      timeline_->remove_watchpoint(replay_task, req.watch().addr,
-                                   req.watch().kind, watchpoint_type(req.type));
-      if (&session != &timeline_->current_session()) {
-        target->vm()->remove_watchpoint(req.watch().addr, req.watch().kind,
-                                        watchpoint_type(req.type));
+      remote_ptr<void> addr = req.watch().addr;
+      if (req.type == DREQ_REMOVE_HW_BREAK) {
+        addr = breakpoint_addr(target, remote_code_ptr(addr.as_int()), false)
+                   .to_data_ptr<void>();
+      }
+      if (!addr.is_null()) {
+        timeline_->remove_watchpoint(replay_task, addr, req.watch().kind,
+                                     watchpoint_type(req.type));
+        if (&session != &timeline_->current_session()) {
+          target->vm()->remove_watchpoint(addr, req.watch().kind,
+                                          watchpoint_type(req.type));
+        }
       }
       dbg->reply_watchpoint_request(true);
       return;
@@ -1501,8 +1677,16 @@ void GdbServer::try_lazy_reverse_singlesteps(GdbRequest& req) {
       now = timeline_->mark();
     }
     ReplayTimeline::Mark previous = timeline_->lazy_reverse_singlestep(now, t);
+    // Step back over extended jump patch instructions the debugger doesn't
+    // see as instructions of their own (see in_same_addr_patch_code).
+    for (int i = 0; i < 16 && previous &&
+                    in_same_addr_patch_code(t, previous.regs().ip());
+         ++i) {
+      previous = timeline_->lazy_reverse_singlestep(previous, t);
+    }
     if (!previous ||
-        reverse_stepped_into_patch(t, now.regs().ip(), previous.regs().ip())) {
+        reverse_stepped_into_patch(t, debugger_regs(t, now.regs()).ip(),
+                                   previous.regs().ip())) {
       // Let debug_one_step take it back to the jump to the patch.
       break;
     }
@@ -1522,7 +1706,7 @@ void GdbServer::try_lazy_reverse_singlesteps(GdbRequest& req) {
         break;
       }
       LOG(debug) << "  using lazy reverse-singlestep registers";
-      dispatch_regs_request(now.regs(), now.extra_regs());
+      dispatch_regs_request(debugger_regs(t, now.regs()), now.extra_regs());
     }
   }
 
@@ -1689,8 +1873,9 @@ GdbServer::ContinueOrStop GdbServer::debug_one_step(
       RunCommand command = compute_run_command_from_actions(
           require_timeline_current_task(), req, &signal_to_deliver);
       // Ignore gdb's |signal_to_deliver|; we just have to follow the replay.
-      if (command != RUN_SINGLESTEP ||
-          !step_over_patch(require_timeline_current_task(), &result)) {
+      if (command == RUN_SINGLESTEP) {
+        single_step_forward(&result);
+      } else {
         result = timeline_->replay_step_forward(command);
       }
     }
@@ -1733,9 +1918,20 @@ GdbServer::ContinueOrStop GdbServer::debug_one_step(
       case RUN_SINGLESTEP: {
         Task* t = timeline_->current_session().find_task(last_continue_task.tuid);
         DEBUG_ASSERT(t);
-        remote_code_ptr from = t->ip();
+        remote_code_ptr from = debugger_regs(t).ip();
         result = timeline_->reverse_singlestep(
             last_continue_task.tuid, t->tick_count(), stop_filter, interrupt_check);
+        // Step back over extended jump patch instructions the debugger
+        // doesn't see as instructions of their own.
+        for (int i = 0; i < 16 && only_singlestep_complete(result); ++i) {
+          t = timeline_->current_session().find_task(last_continue_task.tuid);
+          if (!t || !in_same_addr_patch_code(t, t->ip())) {
+            break;
+          }
+          result = timeline_->reverse_singlestep(last_continue_task.tuid,
+                                                 t->tick_count(), stop_filter,
+                                                 interrupt_check);
+        }
         ReplayTask* rt =
             timeline_->current_session().find_task(last_continue_task.tuid);
         const PatchStub* stub =
@@ -1744,8 +1940,19 @@ GdbServer::ContinueOrStop GdbServer::debug_one_step(
                 : nullptr;
         if (stub) {
           reverse_step_out_of_patch(
-              rt, remote_code_ptr(stub->patch_addr.as_int()), &result,
+              rt, remote_code_ptr(stub->patch_addr.as_int()), from, &result,
               stop_filter, interrupt_check);
+          rt = timeline_->current_session().find_task(last_continue_task.tuid);
+          if (rt && only_singlestep_complete(result) &&
+              debugger_regs(rt).ip() == from) {
+            // We came back from the stub's syscall instruction to the jump
+            // to the stub, which the debugger sees as the same instruction.
+            // Step back over that too.
+            result = timeline_->reverse_singlestep(last_continue_task.tuid,
+                                                   rt->tick_count(),
+                                                   stop_filter,
+                                                   interrupt_check);
+          }
         }
         break;
       }

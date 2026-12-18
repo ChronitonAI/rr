@@ -80,6 +80,15 @@ public:
                                   const ExtraRegisters& extra_regs,
                                   GdbServerRegister which);
 
+  /**
+   * The registers the debugger is shown for |t| when its registers are
+   * |regs|. Where an extended jump patch does what the patched code did
+   * (see PatchStub), the pc is the corresponding address in the patched
+   * code, so debuggers use the patched function's unwind info there.
+   */
+  static Registers debugger_regs(Task* t, const Registers& regs);
+  static Registers debugger_regs(Task* t);
+
   // Null if this is an emergency debug session.
   ReplayTimeline* timeline() { return timeline_; }
 
@@ -102,9 +111,12 @@ private:
 
   void dispatch_regs_request(const Registers& regs,
                              const ExtraRegisters& extra_regs);
+  remote_code_ptr breakpoint_addr(Task* t, remote_code_ptr addr, bool insert);
   bool step_over_patch(ReplayTask* t, ReplayResult* result);
+  void single_step_forward(ReplayResult* result);
   void reverse_step_out_of_patch(
-      ReplayTask* t, remote_code_ptr patch_addr, ReplayResult* result,
+      ReplayTask* t, remote_code_ptr patch_addr, remote_code_ptr from,
+      ReplayResult* result,
       const std::function<bool(ReplayTask* t, const BreakStatus&)>& stop_filter,
       const std::function<bool()>& interrupt_check);
   enum ReportState { REPORT_NORMAL, REPORT_THREADS_DEAD };
@@ -326,6 +338,11 @@ private:
     ExtraRegisters extra_regs;
   };
   std::unordered_map<int, SavedRegisters> saved_register_states;
+
+  // Debugger breakpoints that aren't where the debugger set them (see
+  // breakpoint_addr()), by address space and the debugger's address.
+  std::map<std::pair<AddressSpaceUid, remote_code_ptr>, remote_code_ptr>
+      moved_breakpoints;
 
   std::vector<GdbServerRegister> register_description;
 };

@@ -993,6 +993,25 @@ const PatchStub* AddressSpace::patch_stub_returning_to(Task* t,
                                                                   : nullptr;
 }
 
+remote_code_ptr AddressSpace::patched_code_ip_for_stub_ip(Task* t,
+                                                          remote_code_ptr ip,
+                                                          bool* same_addr) {
+  if (patch_stubs_.empty()) {
+    return nullptr;
+  }
+  const PatchStub* stub = patch_stub_containing(t, ip);
+  return stub ? stub->patched_code_ip(ip, same_addr) : nullptr;
+}
+
+remote_code_ptr AddressSpace::stub_ip_for_patched_code_ip(Task* t,
+                                                          remote_code_ptr addr) {
+  if (patch_stubs_.empty()) {
+    return nullptr;
+  }
+  const PatchStub* stub = patch_stub_at(t, addr);
+  return stub ? stub->stub_ip(addr) : nullptr;
+}
+
 void AddressSpace::replace_patches_with_original_code(
     Task* t, uint8_t* buf, size_t length, remote_ptr<uint8_t> addr) {
   if (patch_stubs_.empty()) {
