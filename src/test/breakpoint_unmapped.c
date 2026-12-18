@@ -4,7 +4,8 @@
 
 /* The debugger script puts a breakpoint at page + BP_OFFSET while the page
    is mapped, then lets the program unmap the page and map a new one at the
-   same address. */
+   same address. The pages are executable so that reverse execution puts the
+   breakpoint into them too. */
 #define BP_OFFSET 64
 
 static char* page;
@@ -31,7 +32,7 @@ static __attribute__((noinline)) void breakpoint(void) {
 
 static void map_page(size_t page_size, int value) {
   char* old = __atomic_load_n(&page, __ATOMIC_SEQ_CST);
-  char* p = mmap(old, page_size, PROT_READ | PROT_WRITE,
+  char* p = mmap(old, page_size, PROT_READ | PROT_WRITE | PROT_EXEC,
                  MAP_PRIVATE | MAP_ANONYMOUS | (old ? MAP_FIXED : 0), -1, 0);
   test_assert(p != MAP_FAILED);
   __atomic_store_n(&page, p, __ATOMIC_SEQ_CST);

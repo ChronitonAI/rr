@@ -2571,6 +2571,9 @@ ReplayResult ReplaySession::replay_step(const StepConstraints& constraints) {
     check_approaching_ticks_target(t, constraints, result.break_status);
 
     t->unmap_dead_syscallbufs_if_required();
+    // This step may have mapped code at the address of a breakpoint that
+    // isn't in memory.
+    t->vm()->place_breakpoints_in_new_code(t);
   }
 
   advance_to_next_trace_frame();

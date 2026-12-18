@@ -618,12 +618,31 @@ public:
   void notify_written(Task* t, remote_ptr<void> addr, size_t num_bytes,
                       uint32_t flags);
 
+  enum BreakpointPlacement {
+    // Put the breakpoint instruction at the address now, whatever is
+    // mapped there.
+    PLACE_NOW,
+    // Put it there now if the address is in executable memory. Otherwise
+    // keep the breakpoint without putting it in memory, until executable,
+    // non-writable memory is mapped there; see
+    // place_breakpoints_in_new_code().
+    PLACE_IN_CODE
+  };
   /**
    * Ensure a breakpoint of |type| is set at |addr|. Returns false, without
-   * adding a reference, if the breakpoint instruction can't be put in memory
-   * there.
+   * adding a reference, if |placement| is PLACE_NOW and the breakpoint
+   * instruction can't be put in memory there.
    */
-  bool add_breakpoint(remote_code_ptr addr, BreakpointType type);
+  bool add_breakpoint(remote_code_ptr addr, BreakpointType type,
+                      BreakpointPlacement placement = PLACE_NOW);
+  /**
+   * Put breakpoints that aren't in memory into the executable, non-writable
+   * memory mapped at their addresses now. Executable memory that is also
+   * writable is left alone, since the tracee may still write the code.
+   * Call this once rr has finished writing the memory that a replay step
+   * maps, since rr writes the contents of many mappings after mapping them.
+   */
+  void place_breakpoints_in_new_code(Task* t);
   /**
    * Remove a |type| reference to the breakpoint at |addr|.  If
    * the removed reference was the last, the breakpoint is
@@ -1077,6 +1096,17 @@ private:
    */
   bool has_breakpoint_insn_at(Task* t, remote_code_ptr addr);
   /**
+   * Make sure the breakpoint instruction of |bp|, whose mapping changed,
+   * is in memory at |addr|, and clear |mapping_changed|. Returns false if
+   * it can't be written there.
+   */
+  bool put_breakpoint_back(Task* t, remote_code_ptr addr, Breakpoint& bp);
+  /**
+   * Return true if |addr| is in executable memory, and if |writable_ok| is
+   * false, not writable.
+   */
+  bool is_code(remote_code_ptr addr, bool writable_ok) const;
+  /**
    * The memory in |range| was unmapped or replaced by a new mapping:
    * mark the breakpoints in it with |mapping_changed|.
    */
@@ -1212,11 +1242,12 @@ private:
     int internal_count, user_count;
     uint8_t overwritten_data[MAX_BKPT_INSTRUCTION_LENGTH];
     // Set when the memory under the breakpoint was unmapped or replaced by
-    // a new mapping. The breakpoint instruction may not be in memory then,
-    // and |overwritten_data| may not be what it would have to restore.
-    // Memory that came back with its contents (a shared copy of a private
-    // mapping, say) still holds the instruction, so check memory before
-    // relying on either.
+    // a new mapping, or when add_breakpoint() with PLACE_IN_CODE found no
+    // code to put it into. The breakpoint instruction may not be in memory
+    // then, and |overwritten_data| may not be what it would have to
+    // restore. Memory that came back with its contents (a shared copy of a
+    // private mapping, say) still holds the instruction, so check memory
+    // before relying on either.
     bool mapping_changed;
 
     int* counter(BreakpointType which) {

@@ -1053,6 +1053,9 @@ void AddressSpace::protect(Task* t, remote_ptr<void> addr, size_t num_bytes,
     // are adjacent to |last_overlap|.
     coalesce_around(t, mem.find(last_overlap));
   }
+  if ((prot & PROT_EXEC) && !(prot & PROT_WRITE)) {
+    place_breakpoints_in_new_code(t);
+  }
 }
 
 void AddressSpace::fixup_mprotect_growsdown_parameters(Task* t) {
@@ -1161,39 +1164,66 @@ bool AddressSpace::has_breakpoint_insn_at(Task* t, remote_code_ptr addr) {
          !memcmp(data, breakpoint_insn(arch()), bkpt_size);
 }
 
-bool AddressSpace::add_breakpoint(remote_code_ptr addr, BreakpointType type) {
+bool AddressSpace::put_breakpoint_back(Task* t, remote_code_ptr addr,
+                                       Breakpoint& bp) {
+  if (!has_breakpoint_insn_at(t, addr)) {
+    uint8_t overwritten_data[MAX_BKPT_INSTRUCTION_LENGTH];
+    if (!write_breakpoint_insn(t, addr, overwritten_data)) {
+      return false;
+    }
+    memcpy(bp.overwritten_data, overwritten_data, sizeof(overwritten_data));
+  }
+  bp.mapping_changed = false;
+  return true;
+}
+
+bool AddressSpace::is_code(remote_code_ptr addr, bool writable_ok) const {
+  remote_ptr<void> p = addr.to_data_ptr<void>();
+  if (!has_mapping(p)) {
+    return false;
+  }
+  int prot = mapping_of(p).map.prot();
+  return (prot & PROT_EXEC) && (writable_ok || !(prot & PROT_WRITE));
+}
+
+bool AddressSpace::add_breakpoint(remote_code_ptr addr, BreakpointType type,
+                                  BreakpointPlacement placement) {
   // Grab a random task from the VM so we can use its
   // read/write_mem() helpers.
   Task* t = first_running_task();
+  // With PLACE_IN_CODE, a breakpoint that can't go into code at |addr| yet
+  // is registered with |mapping_changed| set, as if its memory had been
+  // replaced, and place_breakpoints_in_new_code() puts it there later.
+  bool place_now = placement == PLACE_NOW || is_code(addr, true);
   auto it = breakpoints.find(addr);
   if (it == breakpoints.end()) {
-    uint8_t overwritten_data[MAX_BKPT_INSTRUCTION_LENGTH];
-    if (!t || !write_breakpoint_insn(t, addr, overwritten_data)) {
-      return false;
-    }
-    auto it_and_is_new = breakpoints.insert(make_pair(addr, Breakpoint()));
-    DEBUG_ASSERT(it_and_is_new.second);
-    memcpy(it_and_is_new.first->second.overwritten_data,
-      overwritten_data, sizeof(overwritten_data));
-    it = it_and_is_new.first;
-  } else if (it->second.mapping_changed) {
-    // The memory under the breakpoint was unmapped or replaced since the
-    // breakpoint instruction was written. Write it into what is there now.
-    if (!t) {
-      return false;
-    }
-    if (!has_breakpoint_insn_at(t, addr)) {
-      uint8_t overwritten_data[MAX_BKPT_INSTRUCTION_LENGTH];
-      if (!write_breakpoint_insn(t, addr, overwritten_data)) {
+    Breakpoint bp;
+    if (!place_now || !t ||
+        !write_breakpoint_insn(t, addr, bp.overwritten_data)) {
+      if (placement == PLACE_NOW) {
         return false;
       }
-      memcpy(it->second.overwritten_data, overwritten_data,
-             sizeof(overwritten_data));
+      bp.mapping_changed = true;
     }
-    it->second.mapping_changed = false;
+    it = breakpoints.insert(make_pair(addr, bp)).first;
+  } else if (it->second.mapping_changed && place_now) {
+    // The memory under the breakpoint was unmapped or replaced since the
+    // breakpoint instruction was written. Write it into what is there now.
+    if ((!t || !put_breakpoint_back(t, addr, it->second)) &&
+        placement == PLACE_NOW) {
+      return false;
+    }
   }
   it->second.ref(type);
   return true;
+}
+
+void AddressSpace::place_breakpoints_in_new_code(Task* t) {
+  for (auto& it : breakpoints) {
+    if (it.second.mapping_changed && is_code(it.first, false)) {
+      put_breakpoint_back(t, it.first, it.second);
+    }
+  }
 }
 
 void AddressSpace::remove_all_breakpoints() {
@@ -2348,8 +2378,9 @@ void AddressSpace::destroy_breakpoint(BreakpointMap::const_iterator it) {
   auto data = it->second.overwritten_data;
   if (it->second.mapping_changed && !has_breakpoint_insn_at(t, it->first)) {
     // The memory the breakpoint instruction was written into was unmapped
-    // or replaced. There's nothing of ours to restore, and the saved bytes
-    // would overwrite whatever is there now.
+    // or replaced, or it was never written (PLACE_IN_CODE). There's nothing
+    // of ours to restore, and the saved bytes would overwrite whatever is
+    // there now.
     LOG(debug) << "Not writing back at " << ptr
                << ": the breakpoint instruction isn't there";
     breakpoints.erase(it);
@@ -2383,6 +2414,11 @@ void AddressSpace::maybe_update_breakpoints(Task* t, remote_ptr<uint8_t> addr,
   }
   for (auto& it : breakpoints) {
     remote_ptr<uint8_t> bp_addr = it.first.to_data_ptr<uint8_t>();
+    if (it.second.mapping_changed) {
+      // The breakpoint isn't in this memory; don't put it into data.
+      // place_breakpoints_in_new_code() puts it into code.
+      continue;
+    }
     if (addr <= bp_addr && bp_addr < addr + len - 1) {
       // This breakpoint was overwritten. Note the new data and reset the
       // breakpoint.
@@ -2392,7 +2428,6 @@ void AddressSpace::maybe_update_breakpoints(Task* t, remote_ptr<uint8_t> addr,
       ASSERT(t, ok);
       t->write_bytes_helper(bp_addr, bkpt_instruction_length(arch()),
         breakpoint_insn(arch()));
-      it.second.mapping_changed = false;
     }
   }
 }

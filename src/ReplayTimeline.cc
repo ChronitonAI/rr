@@ -756,11 +756,14 @@ void ReplayTimeline::remove_breakpoints_and_watchpoints() {
 void ReplayTimeline::apply_breakpoints_internal() {
   for (auto& bp : breakpoints) {
     AddressSpace* vm = current->find_address_space(get<0>(bp));
-    // XXX handle cases where we can't apply a breakpoint right now. Later
-    // during replay the address space might be created (or new mappings might
-    // be created) and we should reapply breakpoints then.
+    // We may be at a time when there's no code, or other memory, at the
+    // breakpoint's address; PLACE_IN_CODE puts it there when code is mapped
+    // there, and keeps it out of data.
+    // XXX handle cases where the address space doesn't exist yet. Later
+    // during replay it might be created and we should reapply breakpoints
+    // then.
     if (vm) {
-      vm->add_breakpoint(get<1>(bp), BKPT_USER);
+      vm->add_breakpoint(get<1>(bp), BKPT_USER, AddressSpace::PLACE_IN_CODE);
     }
   }
   for (auto& wp : watchpoints) {
