@@ -148,6 +148,14 @@ public:
                          WatchType type);
   void remove_breakpoints_and_watchpoints();
   bool has_breakpoint_at_address(ReplayTask* t, remote_code_ptr addr);
+  // A breakpoint for rr's own use that doesn't replace, and isn't replaced
+  // by, the debugger's breakpoints at the same address. It reports hits like
+  // the debugger's. Remove it with remove_private_breakpoint, passing the
+  // condition (which must not be null) to identify it.
+  bool add_private_breakpoint(ReplayTask* t, remote_code_ptr addr,
+                              std::unique_ptr<BreakpointCondition> condition);
+  void remove_private_breakpoint(AddressSpaceUid uid, remote_code_ptr addr,
+                                 const BreakpointCondition* condition);
   bool has_watchpoint_at_address(ReplayTask* t, remote_ptr<void> addr,
                                  size_t num_bytes, WatchType type);
 

@@ -260,7 +260,8 @@ struct ExpressionState {
       case OP_const64:
         return push(fetch<uint64_t>());
       case OP_reg: {
-        GdbServerRegisterValue v = GdbServer::get_reg(t->regs(), t->extra_regs(),
+        GdbServerRegisterValue v = GdbServer::get_reg(GdbServer::debugger_regs(t),
+                                                t->extra_regs(),
                                                 GdbServerRegister(fetch<uint16_t>()));
         if (!v.defined) {
           set_error();
