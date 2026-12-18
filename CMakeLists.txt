@@ -1753,6 +1753,8 @@ set(TESTS_WITH_PROGRAM
   exit_group
   exit_race
   exit_status
+  extended_jump_patch_bt
+  extended_jump_patch_step
   x86/explicit_checkpoints
   fd_limit
   fork_stress
