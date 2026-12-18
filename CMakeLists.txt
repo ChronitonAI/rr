@@ -1865,6 +1865,7 @@ set(TESTS_WITH_PROGRAM
   x86/string_instruction_switch
   x86/string_instructions_watch
   x86/syscallbuf_branch_check
+  syscall_at_patch_site_bt
   syscallbuf_fd_disabling
   x86/syscallbuf_rdtsc_page
   syscallbuf_signal_blocking_read
