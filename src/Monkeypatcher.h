@@ -9,6 +9,7 @@
 
 #include "preload/preload_interface.h"
 
+#include "PatchStub.h"
 #include "remote_code_ptr.h"
 #include "remote_ptr.h"
 
@@ -211,6 +212,12 @@ public:
   std::vector<patched_syscall> syscall_stub_list;
   std::map<remote_ptr<uint8_t>, size_t> syscallbuf_stubs_by_extended_patch;
   std::map<remote_ptr<uint8_t>, size_t> syscallbuf_stubs_by_patch_addr;
+
+  /**
+   * The extended jump patch the last patching created. The patch event of a
+   * successful patching records it.
+   */
+  PatchStub last_patch_stub;
 
 private:
   void patch_dl_runtime_resolve(RecordTask* t, ElfReader& reader,

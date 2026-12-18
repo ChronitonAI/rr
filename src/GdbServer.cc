@@ -83,6 +83,15 @@ GdbServer::GdbServer(std::unique_ptr<GdbServerConnection>& connection,
   memset(&stop_siginfo, 0, sizeof(stop_siginfo));
 }
 
+GdbServer::~GdbServer() {
+  for (const auto& file : patch_stub_elf_files) {
+    unlink(file.c_str());
+  }
+  if (!patch_stub_elf_dir.empty()) {
+    rmdir(patch_stub_elf_dir.c_str());
+  }
+}
+
 /**
  * Attempt to find the value of |regname| (a DebuggerRegister
  * name), and if so (i) write it to |buf|; (ii)
@@ -282,11 +291,15 @@ void GdbServer::maybe_intercept_mem_request(Task* target, const GdbRequest& req,
    * address and sets a breakpoint there, potentially corrupting program data.
    * gdb sometimes reads a whole block of memory around the stack pointer so
    * handle cases where the top-of-stack word is contained in a larger range.
+   * The extended jump patches in the library list we sent have CFI, so this
+   * isn't needed for them.
    */
   size_t size = word_size(target->arch());
   if (target->regs().sp().as_int() >= req.mem_.addr &&
       target->regs().sp().as_int() + size <= req.mem_.addr + result->size() &&
-      is_in_patch_stubs(target, target->ip())) {
+      is_in_patch_stubs(target, target->ip()) &&
+      !(listed_patch_stubs &&
+        listed_patch_stubs->contains(target->ip().to_data_ptr<void>()))) {
     memset(result->data() + target->regs().sp().as_int() - req.mem_.addr, 0,
            size);
   }
@@ -305,8 +318,53 @@ static vector<GdbServerConnection::ThreadInfo> thread_info(const Session& sessio
 
 void GdbServer::notify_stop_internal(const Session& session,
                                      ExtendedTaskId which, int sig,
-                                     const string& reason) {
-  dbg->notify_stop(which, sig, thread_info(session), reason);
+                                     const string& reason,
+                                     bool report_libraries) {
+  // When lldb reads the library list from us, tell it in the stop reply when
+  // there are extended jump patches we haven't told it about, so that it
+  // reads the list, whose last library describes them, again. gdb would take
+  // that stop reply as a library event instead of the stop; for gdb, rr's gdb
+  // script checks rr-patch-stubs-unlisted at stops.
+  unique_ptr<PatchStubElf> stubs;
+  if (report_libraries && dbg->debugger() == DebuggerType::LLDB &&
+      dbg->reads_svr4_libraries()) {
+    Task* t = session.find_task(which.tuid);
+    if (t) {
+      stubs = make_unique<PatchStubElf>(t);
+      if (announced_patch_stubs ? stubs->covered_by(*announced_patch_stubs)
+                                : stubs->empty()) {
+        stubs = nullptr;
+      }
+    }
+  }
+  if (dbg->notify_stop(which, sig, thread_info(session), reason,
+                       stubs != nullptr) &&
+      stubs) {
+    announced_patch_stubs = std::move(stubs);
+  }
+}
+
+bool GdbServer::patch_stubs_unlisted(Task* t) {
+  if (!dbg->reads_svr4_libraries()) {
+    return false;
+  }
+  // The debugger only gets to an extended jump patch through the pc of a
+  // thread: the CFI of the syscall hook skips the extended jump patch.
+  unique_ptr<PatchStubElf> stubs;
+  for (Task* thread : t->thread_group()->task_set()) {
+    remote_ptr<void> ip = thread->ip().to_data_ptr<void>();
+    if (!is_in_patch_stubs(thread, thread->ip()) ||
+        (listed_patch_stubs && listed_patch_stubs->contains(ip))) {
+      continue;
+    }
+    if (!stubs) {
+      stubs = make_unique<PatchStubElf>(t);
+    }
+    if (stubs->contains(ip)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void GdbServer::dispatch_debugger_request(Session& session,
@@ -499,6 +557,9 @@ void GdbServer::dispatch_debugger_request(Session& session,
       dbg->reply_get_auxv(target->vm()->saved_auxv());
       return;
     }
+    case DREQ_GET_LIBRARIES_SVR4:
+      dbg->reply_libraries_svr4(svr4_library_list(target, req.mem().addr));
+      return;
     case DREQ_GET_MEM:
     case DREQ_GET_MEM_BINARY: {
       vector<uint8_t> mem;
@@ -1080,7 +1141,7 @@ void GdbServer::maybe_notify_stop(const Session& session,
     /* Notify the debugger and process any new requests
      * that might have triggered before resuming. */
     notify_stop_internal(session, extended_task_id(t), stop_siginfo.si_signo,
-                         reason.str());
+                         reason.str(), true);
     last_query_task = last_continue_task = extended_task_id(t);
   }
 }
@@ -2035,6 +2096,232 @@ static remote_ptr<void> base_addr_from_rendezvous(Task* t, string fname)
 }
 #endif
 
+static string xml_escape(const string& s) {
+  string result;
+  for (char c : s) {
+    switch (c) {
+      case '&': result += "&amp;"; break;
+      case '<': result += "&lt;"; break;
+      case '>': result += "&gt;"; break;
+      case '"': result += "&quot;"; break;
+      case '\'': result += "&apos;"; break;
+      default: result += c; break;
+    }
+  }
+  return result;
+}
+
+/**
+ * Find the dynamic linker's r_debug from DT_DEBUG in the dynamic section of
+ * |t|'s executable, as gdbserver does. Returns null if there is none (yet).
+ * Sets |*has_dt_debug| to whether the executable has a DT_DEBUG entry.
+ */
+template <typename Arch>
+static remote_ptr<void> find_r_debug(Task* t, bool* has_dt_debug) {
+  *has_dt_debug = false;
+  typedef typename Arch::unsigned_word Word;
+  const vector<uint8_t>& auxv = t->vm()->saved_auxv();
+  Word phdr = 0;
+  Word phnum = 0;
+  for (size_t i = 0; i + 2 * sizeof(Word) <= auxv.size();
+       i += 2 * sizeof(Word)) {
+    Word type;
+    Word value;
+    memcpy(&type, auxv.data() + i, sizeof(Word));
+    memcpy(&value, auxv.data() + i + sizeof(Word), sizeof(Word));
+    if (type == AT_PHDR) {
+      phdr = value;
+    } else if (type == AT_PHNUM) {
+      phnum = value;
+    }
+  }
+  if (!phdr || !phnum) {
+    return nullptr;
+  }
+  bool ok = true;
+  remote_ptr<typename Arch::ElfPhdr> phdrs(phdr);
+  Word bias = 0;
+  Word dynamic = 0;
+  for (Word i = 0; i < phnum; ++i) {
+    auto ph = t->read_mem(phdrs + i, &ok);
+    if (!ok) {
+      return nullptr;
+    }
+    if (ph.p_type == PT_PHDR) {
+      bias = phdr - ph.p_vaddr;
+    } else if (ph.p_type == PT_DYNAMIC) {
+      dynamic = ph.p_vaddr;
+    }
+  }
+  if (!dynamic) {
+    return nullptr;
+  }
+  remote_ptr<typename Arch::ElfDyn> dyn(dynamic + bias);
+  for (int i = 0; i < 10000; ++i, ++dyn) {
+    auto d = t->read_mem(dyn, &ok);
+    if (!ok || d.d_tag == DT_NULL) {
+      break;
+    }
+    if (d.d_tag == DT_DEBUG) {
+      *has_dt_debug = true;
+      return remote_ptr<void>(d.d_val);
+    }
+  }
+  return nullptr;
+}
+
+/**
+ * Append a <library> element for each shared object in the dynamic linker's
+ * link maps to |libraries|, as gdbserver does. The link map of each
+ * namespace is identified by the address of its r_debug. Returns the link
+ * map entry of the executable, the r_debug of the initial namespace in
+ * |base_r_debug|, and whether the executable has a DT_DEBUG entry in
+ * |has_dt_debug|.
+ */
+template <typename Arch>
+static remote_ptr<void> append_link_map(Task* t, string& libraries,
+                                        remote_ptr<void>* base_r_debug,
+                                        bool* has_dt_debug) {
+  typedef typename Arch::unsigned_word Word;
+  typedef typename Arch::link_map LinkMap;
+  remote_ptr<void> r_debug = find_r_debug<Arch>(t, has_dt_debug);
+  *base_r_debug = r_debug;
+  remote_ptr<void> main_lm;
+  bool ok = true;
+  char buf[256];
+  for (int ns = 0; r_debug && ns < 1000; ++ns) {
+    // struct r_debug_extended: r_version, r_map, r_brk, r_state, r_ldbase,
+    // r_next, each in a word.
+    int r_version = t->read_mem(r_debug.cast<int>(), &ok);
+    if (!ok || r_version < 1) {
+      break;
+    }
+    remote_ptr<LinkMap> lm =
+        t->read_mem((r_debug + sizeof(Word)).cast<Word>(), &ok);
+    remote_ptr<LinkMap> prev;
+    for (int i = 0; ok && lm && i < 100000; ++i) {
+      auto entry = t->read_mem(lm, &ok);
+      if (!ok || entry.l_prev.rptr() != prev) {
+        break;
+      }
+      if (ns == 0 && !prev) {
+        // The first entry of the initial namespace is the executable.
+        main_lm = lm;
+      } else {
+        string name = t->read_c_str(entry.l_name.rptr(), &ok);
+        if (!ok) {
+          break;
+        }
+        if (!name.empty()) {
+          snprintf(buf, sizeof(buf),
+                   "\" lm=\"0x%llx\" l_addr=\"0x%llx\" l_ld=\"0x%llx\" "
+                   "lmid=\"0x%llx\"/>",
+                   (long long)lm.as_int(),
+                   (long long)entry.l_addr.rptr().as_int(),
+                   (long long)entry.l_ld.rptr().as_int(),
+                   (long long)r_debug.as_int());
+          libraries += "<library name=\"" + xml_escape(name) + buf;
+        }
+      }
+      prev = lm;
+      lm = entry.l_next.rptr();
+    }
+    if (r_version < 2) {
+      break;
+    }
+    r_debug = t->read_mem((r_debug + 5 * sizeof(Word)).cast<Word>(), &ok);
+    if (!ok) {
+      break;
+    }
+  }
+  return main_lm;
+}
+
+static remote_ptr<void> append_link_map(Task* t, string& libraries,
+                                        remote_ptr<void>* base_r_debug,
+                                        bool* has_dt_debug) {
+  RR_ARCH_FUNCTION(append_link_map, t->arch(), t, libraries, base_r_debug,
+                   has_dt_debug);
+}
+
+string GdbServer::patch_stub_elf_file(const PatchStubElf& stubs) {
+  vector<uint8_t> elf = stubs.build_elf();
+  // Name the file after its contents: the debugger loads the file again
+  // only when its name changes.
+  uint64_t hash = 0xcbf29ce484222325ULL;
+  for (uint8_t b : elf) {
+    hash = (hash ^ b) * 0x100000001b3ULL;
+  }
+  if (patch_stub_elf_dir.empty()) {
+    string dir = string(tmp_dir()) + "/rr-gdb-XXXXXX";
+    if (!mkdtemp(&dir[0])) {
+      LOG(warn) << "Can't create directory for extended jump patch ELF files";
+      return string();
+    }
+    patch_stub_elf_dir = dir;
+  }
+  char name[64];
+  snprintf(name, sizeof(name), "/rr-patch-stubs-%016llx.so",
+           (unsigned long long)hash);
+  string path = patch_stub_elf_dir + name;
+  if (find(patch_stub_elf_files.begin(), patch_stub_elf_files.end(), path) !=
+      patch_stub_elf_files.end()) {
+    return path;
+  }
+  ScopedFd fd(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (!fd.is_open() ||
+      write(fd, elf.data(), elf.size()) != (ssize_t)elf.size()) {
+    LOG(warn) << "Can't write " << path;
+    unlink(path.c_str());
+    return string();
+  }
+  patch_stub_elf_files.push_back(path);
+  return path;
+}
+
+const string& GdbServer::svr4_library_list(Task* t, uint64_t offset) {
+  // The debugger reads the document in chunks. Make them consistent.
+  if (offset > 0 && !svr4_library_document.empty()) {
+    return svr4_library_document;
+  }
+  string libraries;
+  remote_ptr<void> base_r_debug;
+  bool has_dt_debug;
+  remote_ptr<void> main_lm =
+      append_link_map(t, libraries, &base_r_debug, &has_dt_debug);
+  auto stubs = make_unique<PatchStubElf>(t);
+  string file = stubs->empty() ? string() : patch_stub_elf_file(*stubs);
+  if (!file.empty()) {
+    // The ELF file's addresses are absolute and it has no dynamic section, so
+    // the debugger loads it at l_addr 0. It's in the initial namespace.
+    char buf[128];
+    snprintf(buf, sizeof(buf),
+             "\" lm=\"0x%llx\" l_addr=\"0x0\" l_ld=\"0x0\" "
+             "lmid=\"0x%llx\"/>",
+             (long long)stubs->first_page().as_int(),
+             (long long)base_r_debug.as_int());
+    libraries += "<library name=\"" + xml_escape(file) + buf;
+  }
+  announced_patch_stubs = make_unique<PatchStubElf>(*stubs);
+  listed_patch_stubs = file.empty() ? nullptr : std::move(stubs);
+  if (!has_dt_debug && file.empty()) {
+    // Like gdbserver, fail, so that the debugger reads the link map itself,
+    // e.g. for a static executable that loads the dynamic linker later.
+    svr4_library_document.clear();
+    return svr4_library_document;
+  }
+
+  svr4_library_document = "<library-list-svr4 version=\"1.0\"";
+  if (main_lm) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), " main-lm=\"0x%llx\"",
+             (long long)main_lm.as_int());
+    svr4_library_document += buf;
+  }
+  svr4_library_document += ">" + libraries + "</library-list-svr4>";
+  return svr4_library_document;
+}
+
 int GdbServer::open_file(Session& session, Task* continue_task, const std::string& file_name) {
   // XXX should we require file_scope_pid == 0 here?
   ScopedFd contents;
@@ -2045,7 +2332,13 @@ int GdbServer::open_file(Session& session, Task* continue_task, const std::strin
 
   LOG(debug) << "Trying to open " << file_name;
 
-  if (file_name.substr(0, 6) == "/proc/") {
+  if (find(patch_stub_elf_files.begin(), patch_stub_elf_files.end(),
+           file_name) != patch_stub_elf_files.end()) {
+    contents = ScopedFd(file_name.c_str(), O_RDONLY);
+    if (!contents.is_open()) {
+      return -1;
+    }
+  } else if (file_name.substr(0, 6) == "/proc/") {
     char* tid_end;
     long tid = strtol(file_name.c_str() + 6, &tid_end, 10);
     if (*tid_end != '/') {

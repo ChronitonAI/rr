@@ -122,6 +122,7 @@ static bool try_handle_trapped_instruction(RecordTask* t, siginfo_t* si) {
         t->vm()->monkeypatcher().try_patch_trapping_instruction(t, len, true, should_retry_patch)) {
       Event ev = Event::patch_syscall();
       ev.PatchSyscall().patch_trapping_instruction = true;
+      ev.PatchSyscall().stub = t->vm()->monkeypatcher().last_patch_stub;
       t->record_event(ev);
       t->push_event(Event::noop());
       return true;
@@ -183,6 +184,7 @@ static bool try_handle_trapped_instruction(RecordTask* t, siginfo_t* si) {
       // Instruction was patched. Emit event.
       auto ev = Event::patch_syscall();
       ev.PatchSyscall().patch_after_syscall = true;
+      ev.PatchSyscall().stub = t->vm()->monkeypatcher().last_patch_stub;
       t->record_event(ev);
     }
     ASSERT(t, !should_retry_patch);

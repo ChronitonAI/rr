@@ -696,12 +696,56 @@ static bool build_x86_extended_jump_stub(
   return true;
 }
 
-static void add_patched_syscall(Monkeypatcher& patcher,
-                                const Monkeypatcher::patched_syscall& ps) {
+/**
+ * Add |ps|, described by |desc| for the patch event and for debuggers.
+ */
+static void add_patched_syscall(Monkeypatcher& patcher, RecordTask* t,
+                                const Monkeypatcher::patched_syscall& ps,
+                                const PatchStub& desc) {
   size_t index = patcher.syscall_stub_list.size();
   patcher.syscall_stub_list.push_back(ps);
   patcher.syscallbuf_stubs_by_extended_patch[ps.stub_addr] = index;
   patcher.syscallbuf_stubs_by_patch_addr[ps.patch_addr] = index;
+  patcher.last_patch_stub = desc;
+  t->vm()->add_patch_stub(desc);
+}
+
+/**
+ * x86-64 'pop' opcodes, optionally preceded by a REX.B prefix (0x41) for
+ * r8-r15, pop these DWARF registers.
+ */
+static const uint8_t x64_pop_dwarf_regs[8] = { 0 /* rax */, 2 /* rcx */,
+                                               1 /* rdx */, 3 /* rbx */,
+                                               7 /* rsp */, 6 /* rbp */,
+                                               4 /* rsi */, 5 /* rdi */ };
+
+/**
+ * If the |len| bytes of instructions at |insns|, which follow the syscall
+ * instruction in the patched code region, are pops followed by a 'ret',
+ * fill in |desc|'s popped registers.
+ */
+static void find_x64_return(const uint8_t* insns, size_t len,
+                            PatchStub& desc) {
+  vector<uint8_t> regs;
+  size_t i = 0;
+  while (i < len) {
+    bool rex_b = insns[i] == 0x41 && i + 1 < len;
+    uint8_t op = insns[i + rex_b];
+    if (op < 0x58 || op > 0x5f) {
+      break;
+    }
+    uint8_t reg = rex_b ? 8 + (op - 0x58) : x64_pop_dwarf_regs[op - 0x58];
+    if (reg == 7) {
+      // pop %rsp
+      return;
+    }
+    regs.push_back(reg);
+    i += 1 + rex_b;
+  }
+  if (i < len && insns[i] == 0xc3) {
+    desc.returns = true;
+    desc.popped_regs = std::move(regs);
+  }
 }
 
 /**
@@ -798,7 +842,23 @@ static bool patch_syscall_with_hook_x86ish(Monkeypatcher& patcher,
     ps.safe_suffix =
         x86_safe_suffix_size<ExtendedJumpPatch>(instruction_length);
   }
-  add_patched_syscall(patcher, ps);
+  PatchStub desc;
+  desc.addr = extended_jump_start;
+  desc.size = ps.size;
+  if (t->arch() == x86) {
+    desc.kind = fake_syscall_number ? PatchStub::X86_TRAP_INSTRUCTION_STUB
+                                    : PatchStub::X86_SYSCALL_STUB;
+  } else {
+    desc.kind = fake_syscall_number ? PatchStub::X64_TRAP_INSTRUCTION_STUB
+                                    : PatchStub::X64_SYSCALL_STUB;
+    if (!(hook.flags & PATCH_SYSCALL_INSTRUCTION_IS_LAST)) {
+      find_x64_return(hook.patch_region_bytes, hook.patch_region_length,
+                      desc);
+    }
+  }
+  desc.patch_addr = jump_patch_start;
+  desc.return_addr = remote_code_ptr(return_addr.as_int());
+  add_patched_syscall(patcher, t, ps, desc);
 
   intptr_t jump_offset = extended_jump_start - jump_patch_end;
   int32_t jump_offset32 = (int32_t)jump_offset;
@@ -912,7 +972,13 @@ bool patch_syscall_with_hook_arch<ARM64Arch>(Monkeypatcher& patcher,
    * part of the safe suffix.
    */
   ps.safe_suffix = 2 * 4 + 8;
-  add_patched_syscall(patcher, ps);
+  PatchStub desc;
+  desc.addr = extended_jump_start;
+  desc.size = total_patch_size;
+  desc.kind = PatchStub::ARM64_SYSCALL_STUB;
+  desc.patch_addr = svc_ip;
+  desc.return_addr = remote_code_ptr((svc_ip + 4).as_int());
+  add_patched_syscall(patcher, t, ps, desc);
 
   intptr_t jump_offset = extended_jump_start - svc_ip;
   ASSERT(t, jump_offset <= aarch64_b_max_offset && jump_offset >= aarch64_b_min_offset)

@@ -339,6 +339,33 @@ struct MemRange {
   end @1 :RemotePtr;
 }
 
+enum PatchStubKind {
+  # The assembly templates of the same names (see assembly_templates.py)
+  x86SyscallStubExtendedJump @0;
+  x86TrapInstructionStubExtendedJump @1;
+  x64SyscallStubExtendedJump @2;
+  x64TrapInstructionStubExtendedJump @3;
+  # The code Monkeypatcher's encode_extended_jump_aarch64 writes
+  aarch64SyscallStubExtendedJump @4;
+}
+
+# An extended jump patch, as debuggers need it to unwind from it.
+struct PatchStub {
+  start @0 :RemotePtr;
+  size @1 :UInt32;
+  kind @2 :PatchStubKind;
+  # The start of the patched code region
+  patchAddr @3 :RemotePtr;
+  # The end of the patched code region, where execution continues after the
+  # syscall (or trapping) instruction
+  returnAddr @4 :RemotePtr;
+  # x86-64: true if the instructions of the patched code region following the
+  # syscall instruction are pops followed by a ret, with the DWARF numbers of
+  # the popped registers in poppedRegs
+  returns @5 :Bool;
+  poppedRegs @6 :Data;
+}
+
 # The 'events' file is a sequence of these.
 struct Frame {
   tid @0 :Tid;
@@ -360,6 +387,9 @@ struct Frame {
   # function, otherwise zero.
   # For legacy reasons this lives here but it only applies to sched events.
   inSyscallbufSyscallHook @30 :UInt64;
+  # For patchSyscall, patchAfterSyscall and patchTrappingInstruction events:
+  # the extended jump patch the patching created. Older traces don't have it.
+  patchStub @33 :PatchStub;
   event :union {
     instructionTrap @7 :Void;
     patchSyscall @8 :Void;

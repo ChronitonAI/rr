@@ -12,6 +12,7 @@
 #include "AddressSpace.h"
 #include "DiversionSession.h"
 #include "GdbServerConnection.h"
+#include "PatchStubElf.h"
 #include "ReplaySession.h"
 #include "ReplayTimeline.h"
 #include "ScopedFd.h"
@@ -90,6 +91,15 @@ public:
 
   void expect_phantom_continue() { dbg->expect_phantom_continue(); }
 
+  /**
+   * Returns true if the debugger reads the library list from us, and a
+   * thread of |t|'s thread group is in an extended jump patch that the last
+   * list it read doesn't describe.
+   */
+  bool patch_stubs_unlisted(Task* t);
+
+  ~GdbServer();
+
 private:
   GdbServer(std::unique_ptr<GdbServerConnection>& connection, Task* t,
             ReplayTimeline* timeline, const Target& target);
@@ -166,7 +176,22 @@ private:
 
   void notify_stop_internal(const Session& session,
                             ExtendedTaskId which, int sig,
-                            const std::string& reason = std::string());
+                            const std::string& reason = std::string(),
+                            bool report_libraries = false);
+
+  /**
+   * The library-list-svr4 document for |t|'s address space: the dynamic
+   * linker's link map, followed by an ELF file that describes the extended
+   * jump patches (see PatchStubElf). |offset| is the offset the debugger
+   * reads from; for offsets after the first, this is the document of the
+   * first. Empty if the debugger should read the link map itself.
+   */
+  const std::string& svr4_library_list(Task* t, uint64_t offset);
+  /**
+   * Write |stubs|' ELF file, unless we already have, and return its name.
+   * Returns an empty string if that fails.
+   */
+  std::string patch_stub_elf_file(const PatchStubElf& stubs);
 
   /**
    * Return the checkpoint stored as |checkpoint_id| or nullptr if there
@@ -297,6 +322,19 @@ private:
   // bad idea.
   std::map<int, ScopedFd> files;
   std::map<int, FileId> memory_files;
+
+  // The directory holding the ELF files that describe extended jump patches,
+  // and the files. Removed when the debugger disconnects.
+  std::string patch_stub_elf_dir;
+  std::vector<std::string> patch_stub_elf_files;
+  // The last library-list-svr4 document we generated.
+  std::string svr4_library_document;
+  // The extended jump patches in the last library list we sent, or null if
+  // there were none.
+  std::unique_ptr<PatchStubElf> listed_patch_stubs;
+  // The extended jump patches we last told the debugger about, with a library
+  // list or a library event.
+  std::unique_ptr<PatchStubElf> announced_patch_stubs;
   // The pid for gdb's last vFile:setfs
   pid_t file_scope_pid;
 

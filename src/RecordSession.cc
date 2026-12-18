@@ -1130,6 +1130,7 @@ static void retry_syscall_patch(RecordTask* t, remote_code_ptr orig_syscall_ip)
     LOG(debug) << "Retried patch applied successfully";
     auto ev = Event::patch_syscall();
     ev.PatchSyscall().patch_after_syscall = true;
+    ev.PatchSyscall().stub = t->vm()->monkeypatcher().last_patch_stub;
     t->record_event(ev);
   }
   ASSERT(t, !should_retry);
@@ -2454,7 +2455,9 @@ bool RecordSession::process_syscall_entry(RecordTask* t, StepState* step_state,
       bool patched =
           t->vm()->monkeypatcher().try_patch_syscall(t, true, should_retry);
       if (patched) {
-        t->record_event(Event::patch_syscall());
+        auto ev = Event::patch_syscall();
+        ev.PatchSyscall().stub = t->vm()->monkeypatcher().last_patch_stub;
+        t->record_event(ev);
       }
       if (!t->is_stopped() || t->ptrace_event() == PTRACE_EVENT_EXIT) {
         // task exited while we were trying to patch it.

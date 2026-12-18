@@ -136,6 +136,8 @@ enum GdbRequestType {
   //
   // Uses .mem for offset/len.
   DREQ_READ_SIGINFO,
+  // qXfer:libraries-svr4:read. Uses .mem for offset/len.
+  DREQ_GET_LIBRARIES_SVR4,
   DREQ_SEARCH_MEM_BINARY,
   DREQ_MEM_INFO,
   DREQ_MEM_FIRST = DREQ_GET_MEM,
@@ -560,10 +562,15 @@ public:
    * Notify the host that a resume request has "finished", i.e., the
    * target has stopped executing for some reason.  |sig| is the signal
    * that stopped execution, or 0 if execution stopped otherwise.
+   * If |libraries_changed|, the stop reply also says that the shared library
+   * list changed. lldb then reads the list again and handles the stop as
+   * usual; gdb takes such a stop reply as a library event, not as a stop.
+   * Returns false if the stop isn't reported to the debugger (the debugger
+   * asked us to pass the signal, or |which| isn't the debuggee's).
    */
-  void notify_stop(ExtendedTaskId which, int sig,
+  bool notify_stop(ExtendedTaskId which, int sig,
                    const std::vector<ThreadInfo>& threads,
-                   const std::string& reason);
+                   const std::string& reason, bool libraries_changed = false);
 
   /** Notify the debugger that a restart request failed. */
   void notify_restart_failed();
@@ -690,6 +697,12 @@ public:
    * |si_bytes = nullptr|.
    */
   void reply_read_siginfo(const std::vector<uint8_t>& si_bytes);
+
+  /**
+   * Reply to a qXfer:libraries-svr4:read request with |document| (a
+   * library-list-svr4 XML document), or with an error if it's empty.
+   */
+  void reply_libraries_svr4(const std::string& document);
   /**
    * Not yet implemented, but call this after a WRITE_SIGINFO request
    * anyway.
@@ -790,6 +803,12 @@ public:
   bool hwbreak_supported() const { return hwbreak_supported_; }
   bool swbreak_supported() const { return swbreak_supported_; }
   bool multiprocess_supported() const { return multiprocess_supported_; }
+  /**
+   * Returns true if the debugger has read the shared library list with
+   * qXfer:libraries-svr4:read.
+   */
+  bool reads_svr4_libraries() const { return reads_svr4_libraries_; }
+  DebuggerType debugger() const { return debugger_type; }
 
   bool is_pass_signal(int sig);
 
@@ -902,6 +921,7 @@ private:
   bool hwbreak_supported_; // client supports hwbreak extension
   bool swbreak_supported_; // client supports swbreak extension
   bool list_threads_in_stop_reply_; // client requested threads: and thread-pcs: in stop replies
+  bool reads_svr4_libraries_; // see reads_svr4_libraries()
   TargetDescription target_description_;
 
   // true when we're expecting a dummy continue command that

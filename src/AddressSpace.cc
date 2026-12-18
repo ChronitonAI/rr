@@ -1507,6 +1507,11 @@ void AddressSpace::unmap_internal(Task* t, remote_ptr<void> addr,
   };
   for_each_in_range(addr, num_bytes, unmapper);
 
+  // Extended jump patches don't cross page boundaries.
+  patch_stubs_.erase(
+      patch_stubs_.lower_bound(addr.cast<uint8_t>()),
+      patch_stubs_.lower_bound((addr + num_bytes).cast<uint8_t>()));
+
   update_watchpoint_values(addr, addr + num_bytes);
   if (remix_module_) {
     remix_module_->notify_unmapped(static_cast<ReplayTask*>(t),
@@ -2025,6 +2030,7 @@ AddressSpace::AddressSpace(Session* session, const AddressSpace& o,
       monkeypatch_state(o.monkeypatch_state
                             ? new Monkeypatcher(*o.monkeypatch_state)
                             : nullptr),
+      patch_stubs_(o.patch_stubs_),
       traced_syscall_ip_(o.traced_syscall_ip_),
       privileged_traced_syscall_ip_(o.privileged_traced_syscall_ip_),
       syscallbuf_enabled_(o.syscallbuf_enabled_),

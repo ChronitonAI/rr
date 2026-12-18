@@ -264,6 +264,62 @@ static trace::Arch to_trace_arch(SupportedArch arch) {
   }
 }
 
+static trace::PatchStubKind to_trace_patch_stub_kind(PatchStub::Kind kind) {
+  switch (kind) {
+    case PatchStub::X86_SYSCALL_STUB:
+      return trace::PatchStubKind::X86_SYSCALL_STUB_EXTENDED_JUMP;
+    case PatchStub::X86_TRAP_INSTRUCTION_STUB:
+      return trace::PatchStubKind::X86_TRAP_INSTRUCTION_STUB_EXTENDED_JUMP;
+    case PatchStub::X64_SYSCALL_STUB:
+      return trace::PatchStubKind::X64_SYSCALL_STUB_EXTENDED_JUMP;
+    case PatchStub::X64_TRAP_INSTRUCTION_STUB:
+      return trace::PatchStubKind::X64_TRAP_INSTRUCTION_STUB_EXTENDED_JUMP;
+    case PatchStub::ARM64_SYSCALL_STUB:
+      return trace::PatchStubKind::AARCH64_SYSCALL_STUB_EXTENDED_JUMP;
+  }
+  FATAL() << "Unknown extended jump patch kind";
+  return trace::PatchStubKind::X64_SYSCALL_STUB_EXTENDED_JUMP;
+}
+
+/**
+ * Read the extended jump patch of a patch event into |ev|, if |frame| has
+ * one of a kind we know.
+ */
+static void read_patch_stub(const trace::Frame::Reader& frame, Event& ev) {
+  if (!frame.hasPatchStub()) {
+    return;
+  }
+  auto patch_stub = frame.getPatchStub();
+  PatchStub& stub = ev.PatchSyscall().stub;
+  switch (patch_stub.getKind()) {
+    case trace::PatchStubKind::X86_SYSCALL_STUB_EXTENDED_JUMP:
+      stub.kind = PatchStub::X86_SYSCALL_STUB;
+      break;
+    case trace::PatchStubKind::X86_TRAP_INSTRUCTION_STUB_EXTENDED_JUMP:
+      stub.kind = PatchStub::X86_TRAP_INSTRUCTION_STUB;
+      break;
+    case trace::PatchStubKind::X64_SYSCALL_STUB_EXTENDED_JUMP:
+      stub.kind = PatchStub::X64_SYSCALL_STUB;
+      break;
+    case trace::PatchStubKind::X64_TRAP_INSTRUCTION_STUB_EXTENDED_JUMP:
+      stub.kind = PatchStub::X64_TRAP_INSTRUCTION_STUB;
+      break;
+    case trace::PatchStubKind::AARCH64_SYSCALL_STUB_EXTENDED_JUMP:
+      stub.kind = PatchStub::ARM64_SYSCALL_STUB;
+      break;
+    default:
+      // A kind from a later rr. We can't describe it.
+      return;
+  }
+  stub.addr = patch_stub.getStart();
+  stub.size = patch_stub.getSize();
+  stub.patch_addr = patch_stub.getPatchAddr();
+  stub.return_addr = remote_code_ptr(patch_stub.getReturnAddr());
+  stub.returns = patch_stub.getReturns();
+  auto popped_regs = patch_stub.getPoppedRegs();
+  stub.popped_regs.assign(popped_regs.begin(), popped_regs.end());
+}
+
 static trace::CpuTriState to_tristate(bool value) {
   return value ? trace::CpuTriState::KNOWN_TRUE : trace::CpuTriState::KNOWN_FALSE;
 }
@@ -457,6 +513,18 @@ void TraceWriter::write_frame(RecordTask* t, const Event& ev,
       event.setInstructionTrap(Void());
       break;
     case EV_PATCH_SYSCALL:
+      if (ev.PatchSyscall().stub.size) {
+        const PatchStub& stub = ev.PatchSyscall().stub;
+        auto patch_stub = frame.initPatchStub();
+        patch_stub.setStart(stub.addr.as_int());
+        patch_stub.setSize(stub.size);
+        patch_stub.setKind(to_trace_patch_stub_kind(stub.kind));
+        patch_stub.setPatchAddr(stub.patch_addr.as_int());
+        patch_stub.setReturnAddr(stub.return_addr.register_value());
+        patch_stub.setReturns(stub.returns);
+        patch_stub.setPoppedRegs(
+            Data::Reader(stub.popped_regs.data(), stub.popped_regs.size()));
+      }
       if (ev.PatchSyscall().patch_trapping_instruction) {
         event.setPatchTrappingInstruction(Void());
       } else if (ev.PatchSyscall().patch_vsyscall) {
@@ -638,10 +706,12 @@ TraceFrame TraceReader::read_frame(FrameTime skip_before) {
       break;
     case trace::Frame::Event::PATCH_SYSCALL:
       ret.ev = Event::patch_syscall();
+      read_patch_stub(frame, ret.ev);
       break;
     case trace::Frame::Event::PATCH_TRAPPING_INSTRUCTION:
       ret.ev = Event::patch_syscall();
       ret.ev.PatchSyscall().patch_trapping_instruction = true;
+      read_patch_stub(frame, ret.ev);
       break;
     case trace::Frame::Event::PATCH_VSYSCALL:
       ret.ev = Event::patch_syscall();
@@ -650,6 +720,7 @@ TraceFrame TraceReader::read_frame(FrameTime skip_before) {
     case trace::Frame::Event::PATCH_AFTER_SYSCALL:
       ret.ev = Event::patch_syscall();
       ret.ev.PatchSyscall().patch_after_syscall = true;
+      read_patch_stub(frame, ret.ev);
       break;
     case trace::Frame::Event::SYSCALLBUF_ABORT_COMMIT:
       ret.ev = Event::syscallbuf_abort_commit();

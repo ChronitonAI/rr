@@ -178,6 +178,50 @@ RRSetSuppressRunHook()
 #Disabled for now since it's not fully working.
 gdb.events.stop.connect(history_push)
 
+# rr describes its extended jump patches with an ELF file in the library list
+# (see PatchStubElf). gdb reads the list at dynamic linker events, and, when
+# it uses the dynamic linker's SystemTap probes, keeps its own copy in between.
+# When a thread is in an extended jump patch that rr added since gdb last read
+# the list, setting solib-search-path makes gdb read it again. If that fails,
+# we stop trying. rr's gdb server reads the word at the top of the stack of a
+# thread in such a patch as zero, and gdb caches what it read, so then gdb's
+# caches need flushing.
+reload_patch_stubs_failed = False
+
+def flush_target_caches():
+    try:
+        gdb.execute("maintenance flush dcache", to_string=True)
+    except gdb.error:
+        # Before gdb 11, changing stack-cache flushes it.
+        stack_cache = gdb.parameter("stack-cache")
+        for value in (not stack_cache, stack_cache):
+            gdb.execute("set stack-cache " + ("on" if value else "off"),
+                        to_string=True)
+    try:
+        gdb.execute("maintenance flush register-cache", to_string=True)
+    except gdb.error:
+        gdb.execute("flushregs", to_string=True)
+
+def reload_patch_stubs(event):
+    global reload_patch_stubs_failed
+    if reload_patch_stubs_failed:
+        return
+    try:
+        unlisted = gdb.execute("rr-patch-stubs-unlisted", to_string=True)
+    except gdb.error:
+        return
+    if unlisted.strip() == "1":
+        path = gdb.parameter("solib-search-path") or ""
+        try:
+            gdb.execute("set solib-search-path " + path, to_string=True)
+        except gdb.error as e:
+            reload_patch_stubs_failed = True
+            gdb.write("Can't reload rr's extended jump patch library: %s\n" % e,
+                      gdb.STDERR)
+        flush_target_caches()
+
+gdb.events.stop.connect(reload_patch_stubs)
+
 end
 )Delimiter";
 

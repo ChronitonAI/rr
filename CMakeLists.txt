@@ -657,6 +657,7 @@ set(RR_SOURCES
   src/Monkeypatcher.cc
   src/MvCommand.cc
   src/PackCommand.cc
+  src/PatchStubElf.cc
   src/PerfCounters.cc
   src/PerfCounterBuffers.cc
   src/PidFdMonitor.cc

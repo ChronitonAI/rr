@@ -749,6 +749,15 @@ public:
   ScopedFd& pagemap_fd() { return child_pagemap_fd; }
   void set_pagemap_fd(ScopedFd&& fd) { child_pagemap_fd = std::move(fd); }
 
+  /**
+   * The extended jump patches (see Monkeypatcher) in this address space, by
+   * address, from their patch events.
+   */
+  const std::map<remote_ptr<uint8_t>, PatchStub>& patch_stubs() const {
+    return patch_stubs_;
+  }
+  void add_patch_stub(const PatchStub& stub) { patch_stubs_[stub.addr] = stub; }
+
   Monkeypatcher& monkeypatcher() {
     DEBUG_ASSERT(monkeypatch_state);
     return *monkeypatch_state;
@@ -1307,6 +1316,8 @@ private:
   remote_ptr<void> vdso_start_addr;
   // The monkeypatcher that's handling this address space.
   std::unique_ptr<Monkeypatcher> monkeypatch_state;
+  // See patch_stubs().
+  std::map<remote_ptr<uint8_t>, PatchStub> patch_stubs_;
   // The watchpoints set for tasks in this VM.  Watchpoints are
   // programmed per Task, but we track them per address space on
   // behalf of debuggers that assume that model.

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "MemoryRange.h"
+#include "PatchStub.h"
 #include "Registers.h"
 #include "core.h"
 #include "kernel_abi.h"
@@ -121,6 +122,9 @@ struct PatchSyscallEvent {
   bool patch_after_syscall;
   // If true, this patch is for the caller of a vsyscall entry point
   bool patch_vsyscall;
+  // The extended jump patch the patching created. None (size 0) for
+  // vsyscall callers, and in traces from before rr recorded it.
+  PatchStub stub;
 };
 
 /**
@@ -299,6 +303,8 @@ static const syscall_interruption_t interrupted;
 struct Event {
   Event() : event_type(EV_UNASSIGNED) {}
   Event(const DeschedEvent& ev) : event_type(EV_DESCHED), desched(ev) {}
+  Event(const PatchSyscallEvent& ev)
+      : event_type(EV_PATCH_SYSCALL), patch(ev) {}
   Event(EventType type, const SignalEvent& ev) : event_type(type), signal(ev) {}
   Event(const SyscallbufFlushEvent& ev)
       : event_type(EV_SYSCALLBUF_FLUSH), syscallbuf_flush(ev) {}
@@ -399,13 +405,7 @@ struct Event {
   static Event noop() { return Event(EV_NOOP); }
   static Event trace_termination() { return Event(EV_TRACE_TERMINATION); }
   static Event instruction_trap() { return Event(EV_INSTRUCTION_TRAP); }
-  static Event patch_syscall() {
-    auto ev = Event(EV_PATCH_SYSCALL);
-    ev.PatchSyscall().patch_after_syscall = false;
-    ev.PatchSyscall().patch_vsyscall = false;
-    ev.PatchSyscall().patch_trapping_instruction = false;
-    return ev;
-  }
+  static Event patch_syscall() { return Event(PatchSyscallEvent()); }
   static Event sched() {
     auto ev = Event(EV_SCHED);
     ev.Sched().in_syscallbuf_syscall_hook = remote_code_ptr();

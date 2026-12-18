@@ -15,6 +15,7 @@ arch = get_exe_arch()
 stopped_locations = {
     # on i386, we sometimes stop in the middle of nowhere
     'i386': ['(0x[0-9a-f]+ in )?__kernel_vsyscall',
+             '(0x[0-9a-f]+ in )?rr_syscall_stub',
              '(0x[0-9a-f]+ in )?_traced_raw_syscall',
              r'0x[0-9a-f]+ in \?\?',
              '(0x[0-9a-f]+ in )?syscall_traced',
@@ -26,17 +27,15 @@ stopped_locations = {
                     '(0x[0-9a-f]+ in )?pthread_barrier_wait',
                     '(0x[0-9a-f]+ in )?futex_wait',
                     r'0x0*70000002 in \?\?',
-                    # This is the extended jump page. We hide it from the application,
-                    # but not from GDB. Eventually we may want to supply some additional
-                    # debug info to GDB to teach it about this, but for now we just let it be.
-                    r'0x[0-9a-f]+ in \?\?',
+                    # An extended jump patch.
+                    '(0x[0-9a-f]+ in )?rr_syscall_stub',
                     '(0x[0-9a-f]+ in )?syscall_traced',
                     '(0x[0-9a-f]+ in )?rr_page_start'],
     'aarch64': ['(0x[0-9a-f]+ in )?syscall_traced',
                 '(0x[0-9a-f]+ in )?pthread_barrier_wait',
                 '(0x[0-9a-f]+ in )?futex_wait',
-                # Extended jump page
-                r'0x[0-9a-f]+ in \?\?']
+                # An extended jump patch.
+                '(0x[0-9a-f]+ in )?rr_syscall_stub']
 }
 
 for i in range(NUM_THREADS + 1, 1, -1):

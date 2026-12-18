@@ -95,6 +95,14 @@ static SimpleDebuggerExtensionCommand when_end(
       return string("Event at end of recording: ") + to_string(time);
     });
 
+static SimpleDebuggerExtensionCommand rr_patch_stubs_unlisted(
+    "rr-patch-stubs-unlisted",
+    "Print 1 if a thread is in an extended jump patch that the last library"
+    " list the debugger read from rr doesn't describe, 0 otherwise.",
+    [](GdbServer& gdb_server, Task* t, const vector<string>&) {
+      return string(gdb_server.patch_stubs_unlisted(t) ? "1" : "0");
+    });
+
 static std::vector<ReplayTimeline::Mark> back_stack;
 static ReplayTimeline::Mark current_history_cp;
 static std::vector<ReplayTimeline::Mark> forward_stack;

@@ -74,6 +74,7 @@ GdbServerConnection::GdbServerConnection(ThreadGroupUid tguid,
       hwbreak_supported_(false),
       swbreak_supported_(false),
       list_threads_in_stop_reply_(false),
+      reads_svr4_libraries_(false),
       target_description_(std::move(target_description)),
       expecting_phantom_continue_(false) {
 #ifndef REVERSE_EXECUTION
@@ -525,6 +526,21 @@ bool GdbServerConnection::xfer(const char* name, char* args) {
     return true;
   }
 
+  if (!strcmp(name, "libraries-svr4")) {
+    if (strcmp(mode, "read")) {
+      write_packet("");
+      return false;
+    }
+    // We don't advertise augmented-libraries-svr4-read, so the annex is
+    // empty.
+    reads_svr4_libraries_ = true;
+    req = GdbRequest(DREQ_GET_LIBRARIES_SVR4);
+    req.target = query_thread;
+    req.mem().addr = offset;
+    req.mem().len = len;
+    return true;
+  }
+
   if (!strcmp(name, "siginfo")) {
     if (strcmp(annex, "")) {
       write_packet("E00");
@@ -701,6 +717,7 @@ bool GdbServerConnection::query(char* payload) {
                  ";qXfer:features:read+"
                  ";qXfer:auxv:read+"
                  ";qXfer:exec-file:read+"
+                 ";qXfer:libraries-svr4:read+"
                  ";qXfer:siginfo:read+"
                  ";qXfer:siginfo:write+"
                  ";multiprocess+"
@@ -1778,9 +1795,10 @@ void GdbServerConnection::send_stop_reply_packet(ExtendedTaskId thread, int sig,
   write_packet(sstr.str().c_str());
 }
 
-void GdbServerConnection::notify_stop(ExtendedTaskId thread, int sig,
+bool GdbServerConnection::notify_stop(ExtendedTaskId thread, int sig,
                                       const vector<ThreadInfo>& threads,
-                                      const string& reason) {
+                                      const string& reason,
+                                      bool libraries_changed) {
   DEBUG_ASSERT(req.is_resume_request() || req.type == DREQ_INTERRUPT);
 
   // don't pass this signal to gdb if it is specified not to
@@ -1788,7 +1806,7 @@ void GdbServerConnection::notify_stop(ExtendedTaskId thread, int sig,
     LOG(debug) << "discarding stop notification for signal " << sig 
                 << " on thread " << thread << " as specified by QPassSignal";
 
-    return;
+    return false;
   }
 
   if (tguid != thread.tguid) {
@@ -1796,10 +1814,11 @@ void GdbServerConnection::notify_stop(ExtendedTaskId thread, int sig,
                << " because we're debugging tgid " << tguid.tid();
     // Re-use the existing continue request to advance to
     // the next stop we're willing to tell gdb about.
-    return;
+    return false;
   }
 
-  send_stop_reply_packet(thread, sig, threads, reason);
+  send_stop_reply_packet(thread, sig, threads,
+                         libraries_changed ? reason + "library:;" : reason);
 
   // This isn't documented in the gdb remote protocol, but if we
   // don't do this, gdb will sometimes continue to send requests
@@ -1817,6 +1836,7 @@ void GdbServerConnection::notify_stop(ExtendedTaskId thread, int sig,
   }
 
   consume_request();
+  return true;
 }
 
 void GdbServerConnection::notify_restart_failed() {
@@ -1854,6 +1874,19 @@ void GdbServerConnection::reply_get_auxv(const vector<uint8_t>& auxv) {
     write_binary_packet("l", auxv.data(), auxv.size());
   } else {
     write_packet("E01");
+  }
+
+  consume_request();
+}
+
+void GdbServerConnection::reply_libraries_svr4(const string& document) {
+  DEBUG_ASSERT(DREQ_GET_LIBRARIES_SVR4 == req.type);
+
+  if (document.empty()) {
+    write_packet("E01");
+  } else {
+    write_xfer_response(document.data(), document.size(), req.mem().addr,
+                        req.mem().len);
   }
 
   consume_request();
