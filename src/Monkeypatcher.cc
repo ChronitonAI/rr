@@ -508,6 +508,32 @@ remote_code_ptr Monkeypatcher::get_jump_stub_exit_breakpoint(remote_code_ptr ip,
   return nullptr;
 }
 
+/**
+ * Describe, for debuggers, the extended jump patch of |stub_size| bytes at
+ * |stub|, which |patch_size| bytes of |patch| at |patch_addr| will jump to,
+ * and which returns to |return_addr|. Call this before writing |patch|.
+ */
+static PatchStub describe_patch_stub(RecordTask* t, remote_ptr<uint8_t> stub,
+                                     size_t stub_size,
+                                     remote_ptr<uint8_t> patch_addr,
+                                     remote_ptr<uint8_t> return_addr,
+                                     const void* patch, size_t patch_size) {
+  PatchStub ret;
+  ret.start = stub;
+  ret.size = stub_size;
+  ret.patch_addr = patch_addr;
+  ret.return_addr = return_addr;
+  ret.original_code.resize(return_addr - patch_addr);
+  DEBUG_ASSERT(patch_size <= ret.original_code.size());
+  t->read_bytes_helper(patch_addr, ret.original_code.size(),
+                       ret.original_code.data());
+  t->vm()->replace_breakpoints_with_original_values(
+      ret.original_code.data(), ret.original_code.size(), patch_addr);
+  ret.patched_code = ret.original_code;
+  memcpy(ret.patched_code.data(), patch, patch_size);
+  return ret;
+}
+
 static bool hook_can_ignore_interfering_branches(const syscall_patch_hook& hook, size_t jump_patch_size) {
   return hook.patch_region_length >= jump_patch_size &&
     (hook.flags & (PATCH_IS_MULTIPLE_INSTRUCTIONS |
@@ -557,12 +583,15 @@ static bool patch_syscall_with_hook_x86ish(Monkeypatcher& patcher,
     jump_patch_start + patch_region_size;
 
   remote_ptr<uint8_t> extended_jump_start;
+  size_t extended_jump_size;
   if (fake_syscall_number) {
     extended_jump_start = allocate_extended_jump_x86ish<FakeSyscallExtendedJumpPatch>(
         t, patcher.extended_jump_pages, jump_patch_end);
+    extended_jump_size = FakeSyscallExtendedJumpPatch::size;
   } else {
     extended_jump_start = allocate_extended_jump_x86ish<ExtendedJumpPatch>(
           t, patcher.extended_jump_pages, jump_patch_end);
+    extended_jump_size = ExtendedJumpPatch::size;
   }
   if (extended_jump_start.is_null()) {
     return false;
@@ -613,10 +642,15 @@ static bool patch_syscall_with_hook_x86ish(Monkeypatcher& patcher,
     jump_patch[patch_region_size-1] = (int8_t)-patch_size;
   }
   JumpPatch::substitute(jump_patch.data(), jump_offset32);
+  PatchStub patch_stub = describe_patch_stub(
+      t, extended_jump_start, extended_jump_size, jump_patch_start,
+      return_addr, jump_patch.data(), jump_patch.size());
   bool ok = true;
   write_and_record_bytes(t, jump_patch_start, jump_patch.size(), jump_patch.data(), &ok);
   if (!ok) {
     LOG(warn) << "Couldn't write patch; errno=" << errno;
+  } else {
+    patcher.new_stubs.push_back(std::move(patch_stub));
   }
   return ok;
 }
@@ -705,10 +739,15 @@ bool patch_syscall_with_hook_arch<ARM64Arch>(Monkeypatcher& patcher,
 
   const uint32_t offset_imm26 = (jump_offset >> 2) & 0x03ffffff;
   const uint32_t b_inst = 0x14000000 | offset_imm26;
+  PatchStub patch_stub =
+      describe_patch_stub(t, extended_jump_start, total_patch_size, svc_ip,
+                          svc_ip + 4, &b_inst, sizeof(b_inst));
   bool ok = true;
   write_and_record_bytes(t, svc_ip, 4, &b_inst, &ok);
   if (!ok) {
     LOG(warn) << "Couldn't write patch; errno=" << errno;
+  } else {
+    patcher.new_stubs.push_back(std::move(patch_stub));
   }
   return ok;
 }
@@ -719,6 +758,8 @@ static bool patch_syscall_with_hook(Monkeypatcher& patcher, RecordTask* t,
                                     remote_code_ptr ip_of_instruction,
                                     size_t instruction_length,
                                     uint32_t fake_syscall_number) {
+  // Only this patch's stub goes into the patch event that records it.
+  patcher.new_stubs.clear();
   RR_ARCH_FUNCTION(patch_syscall_with_hook_arch, t->arch(), patcher, t, hook,
                    ip_of_instruction, instruction_length, fake_syscall_number);
 }

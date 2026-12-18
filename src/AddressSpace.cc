@@ -922,6 +922,102 @@ void AddressSpace::at_preload_init(Task* t) {
   RR_ARCH_FUNCTION(at_preload_init_arch, t->arch(), t);
 }
 
+void AddressSpace::add_patch_stub(const PatchStub& stub) {
+  patch_stubs_[stub.patch_addr] = stub;
+  patch_stubs_by_start_[stub.start] = stub.patch_addr;
+}
+
+bool AddressSpace::is_patch_in_place(Task* t, const PatchStub& stub) {
+  vector<uint8_t> code(stub.patched_code.size());
+  if (t->read_bytes_fallible(stub.patch_addr, code.size(), code.data()) !=
+      ssize_t(code.size())) {
+    return false;
+  }
+  replace_breakpoints_with_original_values(code.data(), code.size(),
+                                           stub.patch_addr);
+  return code == stub.patched_code;
+}
+
+const PatchStub* AddressSpace::patch_stub_at(Task* t, remote_code_ptr addr) {
+  remote_ptr<uint8_t> p = addr.to_data_ptr<uint8_t>();
+  auto it = patch_stubs_.upper_bound(p);
+  if (it == patch_stubs_.begin()) {
+    return nullptr;
+  }
+  --it;
+  const PatchStub& stub = it->second;
+  if (p >= stub.return_addr || !is_patch_in_place(t, stub)) {
+    return nullptr;
+  }
+  return &stub;
+}
+
+bool AddressSpace::is_inside_patched_code(Task* t, remote_code_ptr addr) {
+  if (patch_stubs_.empty()) {
+    return false;
+  }
+  const PatchStub* stub = patch_stub_at(t, addr);
+  return stub && addr.to_data_ptr<uint8_t>() != stub->patch_addr;
+}
+
+const PatchStub* AddressSpace::patch_stub_containing(Task* t,
+                                                     remote_code_ptr addr) {
+  remote_ptr<uint8_t> p = addr.to_data_ptr<uint8_t>();
+  auto it = patch_stubs_by_start_.upper_bound(p);
+  if (it == patch_stubs_by_start_.begin()) {
+    return nullptr;
+  }
+  --it;
+  auto stub_it = patch_stubs_.find(it->second);
+  if (stub_it == patch_stubs_.end()) {
+    return nullptr;
+  }
+  const PatchStub& stub = stub_it->second;
+  // rr may have patched the same code again, with another stub.
+  if (stub.start != it->first || p >= stub.start + stub.size ||
+      !has_mapping(stub.start) ||
+      !(mapping_flags_of(stub.start) & Mapping::IS_PATCH_STUBS) ||
+      !is_patch_in_place(t, stub)) {
+    return nullptr;
+  }
+  return &stub;
+}
+
+const PatchStub* AddressSpace::patch_stub_returning_to(Task* t,
+                                                       remote_code_ptr addr) {
+  if (patch_stubs_.empty()) {
+    return nullptr;
+  }
+  const PatchStub* stub = patch_stub_at(t, addr - 1);
+  return stub && stub->return_addr == addr.to_data_ptr<uint8_t>() ? stub
+                                                                  : nullptr;
+}
+
+void AddressSpace::replace_patches_with_original_code(
+    Task* t, uint8_t* buf, size_t length, remote_ptr<uint8_t> addr) {
+  if (patch_stubs_.empty()) {
+    return;
+  }
+  MemoryRange range(addr, length);
+  // Start with the last patched code region that starts at or before |addr|.
+  auto it = patch_stubs_.upper_bound(addr);
+  if (it != patch_stubs_.begin()) {
+    --it;
+  }
+  for (; it != patch_stubs_.end() && it->first < addr + length; ++it) {
+    const PatchStub& stub = it->second;
+    MemoryRange overlap =
+        MemoryRange(stub.patch_addr, stub.return_addr).intersect(range);
+    if (!overlap.size() || !is_patch_in_place(t, stub)) {
+      continue;
+    }
+    memcpy(buf + (overlap.start().as_int() - addr.as_int()),
+           stub.original_code.data() +
+               (overlap.start().as_int() - stub.patch_addr.as_int()),
+           overlap.size());
+  }
+}
+
 const AddressSpace::Mapping& AddressSpace::mapping_of(
     remote_ptr<void> addr) const {
   MemoryRange range(floor_page_size(addr), 1);
@@ -1135,7 +1231,7 @@ bool AddressSpace::add_breakpoint(remote_code_ptr addr, BreakpointType type) {
     // Grab a random task from the VM so we can use its
     // read/write_mem() helpers.
     Task* t = first_running_task();
-    if (!t ||
+    if (!t || (type == BKPT_USER && is_inside_patched_code(t, addr)) ||
         bkpt_size !=
             t->read_bytes_fallible(addr.to_data_ptr<uint8_t>(),
                                    bkpt_size, overwritten_data)) {
@@ -2025,6 +2121,8 @@ AddressSpace::AddressSpace(Session* session, const AddressSpace& o,
       monkeypatch_state(o.monkeypatch_state
                             ? new Monkeypatcher(*o.monkeypatch_state)
                             : nullptr),
+      patch_stubs_(o.patch_stubs_),
+      patch_stubs_by_start_(o.patch_stubs_by_start_),
       traced_syscall_ip_(o.traced_syscall_ip_),
       privileged_traced_syscall_ip_(o.privileged_traced_syscall_ip_),
       syscallbuf_enabled_(o.syscallbuf_enabled_),
@@ -2319,18 +2417,33 @@ void AddressSpace::maybe_update_breakpoints(Task* t, remote_ptr<uint8_t> addr,
   if (!len) {
     return;
   }
+  vector<remote_code_ptr> overwritten;
   for (auto& it : breakpoints) {
     remote_ptr<uint8_t> bp_addr = it.first.to_data_ptr<uint8_t>();
     if (addr <= bp_addr && bp_addr < addr + len - 1) {
-      // This breakpoint was overwritten. Note the new data and reset the
-      // breakpoint.
+      // This breakpoint was overwritten. Note the new data.
       bool ok = true;
       t->read_bytes_helper(bp_addr, bkpt_instruction_length(arch()),
         &it.second.overwritten_data, &ok);
       ASSERT(t, ok);
-      t->write_bytes_helper(bp_addr, bkpt_instruction_length(arch()),
-        breakpoint_insn(arch()));
+      overwritten.push_back(it.first);
     }
+  }
+  // Reset the breakpoints. Now that all of them have their new data,
+  // memory (with breakpoint instructions replaced by their data) shows
+  // whether the write patched code.
+  for (remote_code_ptr bp : overwritten) {
+    if (!breakpoints.find(bp)->second.internal_count &&
+        is_inside_patched_code(t, bp)) {
+      // A debugger breakpoint can't stay here: its instruction would break
+      // the jump to the extended jump patch. It stays inactive.
+      LOG(debug) << "Not reinserting breakpoint at " << bp
+                 << " inside patched code";
+      continue;
+    }
+    t->write_bytes_helper(bp.to_data_ptr<uint8_t>(),
+                          bkpt_instruction_length(arch()),
+                          breakpoint_insn(arch()));
   }
 }
 

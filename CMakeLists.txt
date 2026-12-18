@@ -1850,6 +1850,7 @@ set(TESTS_WITH_PROGRAM
   stack_growth
   step_into_lib
   step_thread
+  stepi_patched_syscall
   strict_priorities
   x86/string_instructions
   x86/string_instructions_async_signals
@@ -1919,6 +1920,7 @@ set(TESTS_WITHOUT_PROGRAM
   break_exec
   break_int3
   break_mmap_private
+  break_patched_syscall
   break_msg
   x86/break_rdtsc
   break_sigreturn
@@ -1992,6 +1994,7 @@ set(TESTS_WITHOUT_PROGRAM
   reverse_continue_start
   reverse_finish
   reverse_step_breakpoint
+  reverse_stepi_patched_syscall
   reverse_step_signal
   reverse_step_threads2
   reverse_watchpoint

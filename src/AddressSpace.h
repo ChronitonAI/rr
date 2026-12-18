@@ -756,6 +756,43 @@ public:
 
   void at_preload_init(Task* t);
 
+  /**
+   * Remember an extended jump patch that a patch event recorded in the trace
+   * created in this address space. Only used during replay, so that
+   * debuggers see the patched code as it was before it was patched: memory
+   * reads show its original bytes, breakpoints aren't put into it after its
+   * first byte, and a single-step at its jump steps over the whole patch.
+   * A patch counts (the lookups below find it) only while its patched code
+   * region holds the bytes rr wrote.
+   */
+  void add_patch_stub(const PatchStub& stub);
+  /**
+   * The recorded patch whose patched code region contains |addr|.
+   */
+  const PatchStub* patch_stub_at(Task* t, remote_code_ptr addr);
+  /**
+   * True if |addr| is in a recorded patch's patched code region, after its
+   * first byte. Nothing executes there while the patch is in place, and a
+   * breakpoint instruction there would break the jump to the patch.
+   */
+  bool is_inside_patched_code(Task* t, remote_code_ptr addr);
+  /**
+   * The recorded patch whose stub contains |addr|.
+   */
+  const PatchStub* patch_stub_containing(Task* t, remote_code_ptr addr);
+  /**
+   * The recorded patch whose patched code region ends at |addr|.
+   */
+  const PatchStub* patch_stub_returning_to(Task* t, remote_code_ptr addr);
+  /**
+   * In |buf|, which holds |length| bytes of memory at |addr|, replace the
+   * bytes of recorded patches' patched code regions with the bytes they had
+   * before rr patched them.
+   */
+  void replace_patches_with_original_code(Task* t, uint8_t* buf,
+                                          size_t length,
+                                          remote_ptr<uint8_t> addr);
+
   /* The address of the syscall instruction from which traced syscalls made by
    * the syscallbuf will originate. */
   remote_code_ptr traced_syscall_ip() const { return traced_syscall_ip_; }
@@ -1307,6 +1344,15 @@ private:
   remote_ptr<void> vdso_start_addr;
   // The monkeypatcher that's handling this address space.
   std::unique_ptr<Monkeypatcher> monkeypatch_state;
+  // See add_patch_stub(). By the start of their patched code regions, and
+  // those by the start of their stubs.
+  std::map<remote_ptr<uint8_t>, PatchStub> patch_stubs_;
+  std::map<remote_ptr<uint8_t>, remote_ptr<uint8_t>> patch_stubs_by_start_;
+  /**
+   * True if the patched code region of |stub| holds the bytes rr wrote
+   * (ignoring breakpoint instructions).
+   */
+  bool is_patch_in_place(Task* t, const PatchStub& stub);
   // The watchpoints set for tasks in this VM.  Watchpoints are
   // programmed per Task, but we track them per address space on
   // behalf of debuggers that assume that model.

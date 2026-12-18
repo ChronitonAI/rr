@@ -466,6 +466,19 @@ void TraceWriter::write_frame(RecordTask* t, const Event& ev,
       } else {
         event.setPatchSyscall(Void());
       }
+      // A patch creates at most one extended jump patch.
+      DEBUG_ASSERT(ev.PatchSyscall().stubs.size() <= 1);
+      for (const PatchStub& stub : ev.PatchSyscall().stubs) {
+        auto s = frame.initPatchStub();
+        s.setStart(stub.start.as_int());
+        s.setSize(stub.size);
+        s.setPatchAddr(stub.patch_addr.as_int());
+        s.setReturnAddr(stub.return_addr.as_int());
+        s.setOriginalCode(Data::Reader(stub.original_code.data(),
+                                       stub.original_code.size()));
+        s.setPatchedCode(Data::Reader(stub.patched_code.data(),
+                                      stub.patched_code.size()));
+      }
       break;
     case EV_SYSCALLBUF_ABORT_COMMIT:
       event.setSyscallbufAbortCommit(Void());
@@ -760,6 +773,20 @@ TraceFrame TraceReader::read_frame(FrameTime skip_before) {
     default:
       FATAL() << "Event type not supported";
       break;
+  }
+
+  if (ret.ev.type() == EV_PATCH_SYSCALL && frame.hasPatchStub()) {
+    auto s = frame.getPatchStub();
+    PatchStub stub;
+    stub.start = s.getStart();
+    stub.size = s.getSize();
+    stub.patch_addr = s.getPatchAddr();
+    stub.return_addr = s.getReturnAddr();
+    auto original = s.getOriginalCode();
+    stub.original_code.assign(original.begin(), original.end());
+    auto patched = s.getPatchedCode();
+    stub.patched_code.assign(patched.begin(), patched.end());
+    ret.ev.PatchSyscall().stubs.push_back(std::move(stub));
   }
 
   return ret;

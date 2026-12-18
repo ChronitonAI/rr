@@ -9,6 +9,7 @@
 
 #include "preload/preload_interface.h"
 
+#include "Event.h"
 #include "remote_code_ptr.h"
 #include "remote_ptr.h"
 
@@ -145,6 +146,17 @@ public:
   remote_code_ptr get_jump_stub_exit_breakpoint(remote_code_ptr ip, RecordTask *t);
 
   void unpatch_dl_runtime_resolves(RecordTask* t);
+
+  /**
+   * Move the extended jump patch that the last successful syscall patch
+   * created, if any, into |ev|, the event that records that patch.
+   */
+  void take_new_stubs(PatchSyscallEvent& ev) {
+    ev.stubs = std::move(new_stubs);
+    new_stubs.clear();
+  }
+  // Set by the last successful syscall patch, until take_new_stubs().
+  std::vector<PatchStub> new_stubs;
 
   struct patched_syscall {
     // Pointer to hook inside the syscall_hooks array, which gets initialized

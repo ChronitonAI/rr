@@ -1,0 +1,5 @@
+source `dirname $0`/util.sh
+# Without the syscallbuf, rr doesn't patch syscall instructions.
+skip_if_no_syscall_buf
+record stepi_patched_syscall$bitness
+debug_gdb_only reverse_stepi_patched_syscall

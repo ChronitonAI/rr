@@ -339,6 +339,23 @@ struct MemRange {
   end @1 :RemotePtr;
 }
 
+# An extended jump patch that a patch event created: rr replaced the
+# instructions of the patched code region with a jump to a stub, which calls
+# the syscall hook; execution then continues at the end of the region. Replay
+# uses this to show debuggers the patched code as it was before it was
+# patched. Later versions may add fields describing the stub further.
+struct PatchStub {
+  # The stub.
+  start @0 :RemotePtr;
+  size @1 :UInt32;
+  # The start and the end of the patched code region.
+  patchAddr @2 :RemotePtr;
+  returnAddr @3 :RemotePtr;
+  # The region's bytes before and after rr patched it.
+  originalCode @4 :Data;
+  patchedCode @5 :Data;
+}
+
 # The 'events' file is a sequence of these.
 struct Frame {
   tid @0 :Tid;
@@ -360,6 +377,9 @@ struct Frame {
   # function, otherwise zero.
   # For legacy reasons this lives here but it only applies to sched events.
   inSyscallbufSyscallHook @30 :UInt64;
+  # For patch events: the extended jump patch the patch created, if any.
+  # Recordings made before this field existed don't have it.
+  patchStub @33 :PatchStub;
   event :union {
     instructionTrap @7 :Void;
     patchSyscall @8 :Void;

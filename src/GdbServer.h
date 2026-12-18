@@ -102,6 +102,11 @@ private:
 
   void dispatch_regs_request(const Registers& regs,
                              const ExtraRegisters& extra_regs);
+  bool step_over_patch(ReplayTask* t, ReplayResult* result);
+  void reverse_step_out_of_patch(
+      ReplayTask* t, remote_code_ptr patch_addr, ReplayResult* result,
+      const std::function<bool(ReplayTask* t, const BreakStatus&)>& stop_filter,
+      const std::function<bool()>& interrupt_check);
   enum ReportState { REPORT_NORMAL, REPORT_THREADS_DEAD };
   void maybe_intercept_mem_request(Task* target, const GdbRequest& req,
                                    std::vector<uint8_t>* result);

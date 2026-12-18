@@ -110,9 +110,30 @@ struct DeschedEvent {
   remote_ptr<const struct syscallbuf_record> rec;
 };
 
+/**
+ * An extended jump patch created by a patch event: rr replaced the
+ * instructions of the patched code region with a jump to the stub at
+ * |start|, which calls the syscall hook, and execution continues at the end
+ * of the region. Replay keeps these so that debuggers see the patched code
+ * as it was before it was patched (see AddressSpace::add_patch_stub).
+ */
+struct PatchStub {
+  remote_ptr<uint8_t> start;
+  uint32_t size = 0;
+  // The start and the end of the patched code region.
+  remote_ptr<uint8_t> patch_addr;
+  remote_ptr<uint8_t> return_addr;
+  // The region's bytes before and after rr patched it.
+  std::vector<uint8_t> original_code;
+  std::vector<uint8_t> patched_code;
+};
+
 struct PatchSyscallEvent {
   PatchSyscallEvent() : patch_trapping_instruction(false),
     patch_after_syscall(false), patch_vsyscall(false) {}
+  // The extended jump patch the patch created, if any (and if the recording
+  // rr recorded it).
+  std::vector<PatchStub> stubs;
   // If true, this patch is for a trapping instruction, not a real syscall
   bool patch_trapping_instruction;
   // If true, this patch event comes after a syscall (whereas usually they
@@ -299,6 +320,8 @@ static const syscall_interruption_t interrupted;
 struct Event {
   Event() : event_type(EV_UNASSIGNED) {}
   Event(const DeschedEvent& ev) : event_type(EV_DESCHED), desched(ev) {}
+  Event(const PatchSyscallEvent& ev)
+      : event_type(EV_PATCH_SYSCALL), patch(ev) {}
   Event(EventType type, const SignalEvent& ev) : event_type(type), signal(ev) {}
   Event(const SyscallbufFlushEvent& ev)
       : event_type(EV_SYSCALLBUF_FLUSH), syscallbuf_flush(ev) {}
@@ -399,13 +422,7 @@ struct Event {
   static Event noop() { return Event(EV_NOOP); }
   static Event trace_termination() { return Event(EV_TRACE_TERMINATION); }
   static Event instruction_trap() { return Event(EV_INSTRUCTION_TRAP); }
-  static Event patch_syscall() {
-    auto ev = Event(EV_PATCH_SYSCALL);
-    ev.PatchSyscall().patch_after_syscall = false;
-    ev.PatchSyscall().patch_vsyscall = false;
-    ev.PatchSyscall().patch_trapping_instruction = false;
-    return ev;
-  }
+  static Event patch_syscall() { return Event(PatchSyscallEvent()); }
   static Event sched() {
     auto ev = Event(EV_SCHED);
     ev.Sched().in_syscallbuf_syscall_hook = remote_code_ptr();

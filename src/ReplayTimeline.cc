@@ -700,6 +700,37 @@ void ReplayTimeline::remove_breakpoint(ReplayTask* t, remote_code_ptr addr) {
   breakpoints.erase(it);
 }
 
+bool ReplayTimeline::add_private_breakpoint(
+    ReplayTask* t, remote_code_ptr addr,
+    std::unique_ptr<BreakpointCondition> condition) {
+  DEBUG_ASSERT(condition);
+  apply_breakpoints_and_watchpoints();
+  if (!t->vm()->add_breakpoint(addr, BKPT_USER)) {
+    return false;
+  }
+  breakpoints.insert(make_tuple(t->vm()->uid(), addr, std::move(condition)));
+  return true;
+}
+
+void ReplayTimeline::remove_private_breakpoint(
+    AddressSpaceUid uid, remote_code_ptr addr,
+    const BreakpointCondition* condition) {
+  for (auto it = breakpoints.lower_bound(make_tuple(uid, addr, nullptr));
+       it != breakpoints.end() && get<0>(*it) == uid && get<1>(*it) == addr;
+       ++it) {
+    if (get<2>(*it).get() == condition) {
+      if (breakpoints_applied) {
+        AddressSpace* vm = current->find_address_space(uid);
+        if (vm) {
+          vm->remove_breakpoint(addr, BKPT_USER);
+        }
+      }
+      breakpoints.erase(it);
+      return;
+    }
+  }
+}
+
 bool ReplayTimeline::has_breakpoint_at_address(ReplayTask* t,
                                                remote_code_ptr addr) {
   auto it = breakpoints.lower_bound(make_tuple(t->vm()->uid(), addr, nullptr));
