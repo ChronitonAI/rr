@@ -9,6 +9,7 @@
 
 #include "preload/preload_interface.h"
 
+#include "Event.h"
 #include "remote_code_ptr.h"
 #include "remote_ptr.h"
 
@@ -203,6 +204,17 @@ public:
   // if we are on the exit path in the jump stub
   remote_code_ptr get_jump_stub_exit_breakpoint(remote_code_ptr ip,
                                                 RecordTask* t);
+
+  /**
+   * Move the description of the extended jump patch that the last successful
+   * patch created, if any, into |ev|, which records that patch.
+   */
+  void take_new_stub(PatchSyscallEvent& ev) {
+    ev.stubs = std::move(new_stubs);
+    new_stubs.clear();
+  }
+  // Set by the last successful patch, until take_new_stub().
+  std::vector<PatchStub> new_stubs;
 
   /**
    * All syscall patches, and indexes into this vector by the start of their

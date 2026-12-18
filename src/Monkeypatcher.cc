@@ -696,6 +696,136 @@ static bool build_x86_extended_jump_stub(
   return true;
 }
 
+/**
+ * The CFA rules of the x86 extended jump patches: where the stack pointer of
+ * the patched code is at each instruction, from the row's offset up to the
+ * next row's. The stack setup saves it in stub_scratch_1 and switches to rr's
+ * alternate stack (or moves down the application's), pushes it there and
+ * calls the syscall hook, which returns (on the bail path) to the 'pop %sp'
+ * that restores it. Each comment lists the instructions a row covers.
+ */
+struct StubCfaRow {
+  uint32_t offset;
+  PatchStubCfaRule::Kind kind;
+};
+#define CFA_SP(offset) { offset, PatchStubCfaRule::SP_PLUS }
+#define CFA_DEREF_SCRATCH(offset) { offset, PatchStubCfaRule::DEREF_ADDR }
+#define CFA_DEREF_SP(offset) { offset, PatchStubCfaRule::DEREF_SP_PLUS }
+
+static const StubCfaRow x64_syscall_stub_cfa[] = {
+  CFA_SP(0),             // movq %rsp,(stub_scratch_1); mov $saved_flags+2,%esp
+  CFA_DEREF_SCRATCH(13), // pushfw; movq (stub_scratch_1),%rsp
+  CFA_SP(23),            // incl; cmpl; jne; movq (syscallbuf_stub_alt_stack),%rsp
+  CFA_DEREF_SCRATCH(48), // jmp after_adjust
+  CFA_SP(50),            // subq $256,%rsp
+  CFA_DEREF_SCRATCH(57), // pushq (stub_scratch_1)
+  CFA_DEREF_SP(64),      // callq *jump_target(%rip); popq %rsp
+  CFA_SP(71),            // syscall, the copied instructions, jmp *return_addr
+};
+static const StubCfaRow x64_trap_stub_cfa[] = {
+  CFA_SP(0), CFA_DEREF_SCRATCH(13), CFA_SP(23), CFA_DEREF_SCRATCH(48),
+  CFA_SP(50), CFA_DEREF_SCRATCH(57),
+  CFA_DEREF_SP(64),      // movl $fake_syscall_no,%eax; callq; popq %rsp
+  CFA_SP(76),            // rdtsc, the copied instructions, jmp *return_addr
+};
+static const StubCfaRow x86_syscall_stub_cfa[] = {
+  CFA_SP(0),             // movl %esp,(stub_scratch_1); mov $saved_flags+2,%esp
+  CFA_DEREF_SCRATCH(11), // pushfw; movl (stub_scratch_1),%esp
+  CFA_SP(19),            // incl; cmpl; jne; movl (syscallbuf_stub_alt_stack),%esp
+  CFA_DEREF_SCRATCH(41), // pushl (stub_scratch_1)
+  CFA_DEREF_SP(47),      // call; popl %esp
+  CFA_SP(53),            // int $0x80, the copied instructions, jmp return_addr
+};
+static const StubCfaRow x86_trap_stub_cfa[] = {
+  CFA_SP(0), CFA_DEREF_SCRATCH(11), CFA_SP(19), CFA_DEREF_SCRATCH(41),
+  CFA_DEREF_SP(47),      // movl $fake_syscall_no,%eax; call; popl %esp
+  CFA_SP(58),            // rdtsc, the copied instructions, jmp return_addr
+};
+#undef CFA_SP
+#undef CFA_DEREF_SCRATCH
+#undef CFA_DEREF_SP
+
+// Tie the rows to the templates: the instruction at each row's offset.
+static_assert(X64SyscallStubExtendedJump_bytes[13] == 0x66 &&  // pushfw
+              X64SyscallStubExtendedJump_bytes[23] == 0xff &&  // incl
+              X64SyscallStubExtendedJump_bytes[48] == 0xeb &&  // jmp
+              X64SyscallStubExtendedJump_bytes[50] == 0x48 &&  // subq
+              X64SyscallStubExtendedJump_bytes[57] == 0xff &&  // pushq
+              X64SyscallStubExtendedJump_bytes[64] == 0xff &&  // callq
+              X64SyscallStubExtendedJump_bytes[70] == 0x5c &&  // popq %rsp
+              X64SyscallStubExtendedJump::stub_end - STUB_PATCH_LENGTH == 73,
+              "x64_syscall_stub_cfa doesn't match the template");
+static_assert(X64TrapInstructionStubExtendedJump_bytes[57] == 0xff &&
+              X64TrapInstructionStubExtendedJump_bytes[64] == 0xb8 && // movl
+              X64TrapInstructionStubExtendedJump_bytes[75] == 0x5c &&
+              X64TrapInstructionStubExtendedJump::stub_end -
+                  STUB_PATCH_LENGTH == 78,
+              "x64_trap_stub_cfa doesn't match the template");
+static_assert(X86SyscallStubExtendedJump_bytes[11] == 0x66 &&
+              X86SyscallStubExtendedJump_bytes[19] == 0xff &&
+              X86SyscallStubExtendedJump_bytes[41] == 0xff &&
+              X86SyscallStubExtendedJump_bytes[47] == 0xe8 &&
+              X86SyscallStubExtendedJump_bytes[52] == 0x5c &&
+              X86SyscallStubExtendedJump::stub_end - STUB_PATCH_LENGTH == 55,
+              "x86_syscall_stub_cfa doesn't match the template");
+static_assert(X86TrapInstructionStubExtendedJump_bytes[41] == 0xff &&
+              X86TrapInstructionStubExtendedJump_bytes[47] == 0xb8 &&
+              X86TrapInstructionStubExtendedJump_bytes[57] == 0x5c &&
+              X86TrapInstructionStubExtendedJump::stub_end -
+                  STUB_PATCH_LENGTH == 60,
+              "x86_trap_stub_cfa doesn't match the template");
+
+/**
+ * Describe the x86 extended jump patch |ps|, whose code is |bytes|, for the
+ * trace, so that replay can give debuggers unwind info for it.
+ */
+template <size_t N>
+static PatchStub describe_x86_stub(const Monkeypatcher::patched_syscall& ps,
+                                   const uint8_t* bytes,
+                                   const StubCfaRow (&rows)[N]) {
+  PatchStub stub;
+  stub.start = ps.stub_addr;
+  stub.size = ps.size;
+  stub.patch_addr = ps.patch_addr;
+  stub.return_addr = ps.patch_addr + ps.patch_region_size;
+  // The first instruction moves the stack pointer to stub_scratch_1. Its last
+  // 4 bytes are stub_scratch_1's absolute address (movq with a REX prefix on
+  // x86-64, movl on x86).
+  uint32_t scratch;
+  size_t mov_size = bytes[0] == 0x48 ? 8 : 6;
+  memcpy(&scratch, bytes + mov_size - 4, 4);
+  for (const StubCfaRow& row : rows) {
+    stub.cfa_rules.push_back(
+        { row.offset, row.kind,
+          row.kind == PatchStubCfaRule::DEREF_ADDR ? (int64_t)scratch : 0 });
+  }
+  return stub;
+}
+
+template <typename ExtendedJumpPatch>
+static PatchStub describe_stub(const Monkeypatcher::patched_syscall& ps,
+                               const uint8_t* bytes);
+template <>
+PatchStub describe_stub<X64SyscallStubExtendedJump>(
+    const Monkeypatcher::patched_syscall& ps, const uint8_t* bytes) {
+  return describe_x86_stub(ps, bytes, x64_syscall_stub_cfa);
+}
+template <>
+PatchStub describe_stub<X64TrapInstructionStubExtendedJump>(
+    const Monkeypatcher::patched_syscall& ps, const uint8_t* bytes) {
+  return describe_x86_stub(ps, bytes, x64_trap_stub_cfa);
+}
+template <>
+PatchStub describe_stub<X86SyscallStubExtendedJump>(
+    const Monkeypatcher::patched_syscall& ps, const uint8_t* bytes) {
+  return describe_x86_stub(ps, bytes, x86_syscall_stub_cfa);
+}
+template <>
+PatchStub describe_stub<X86TrapInstructionStubExtendedJump>(
+    const Monkeypatcher::patched_syscall& ps, const uint8_t* bytes) {
+  return describe_x86_stub(ps, bytes, x86_trap_stub_cfa);
+}
+
 static void add_patched_syscall(Monkeypatcher& patcher,
                                 const Monkeypatcher::patched_syscall& ps) {
   size_t index = patcher.syscall_stub_list.size();
@@ -769,6 +899,7 @@ static bool patch_syscall_with_hook_x86ish(Monkeypatcher& patcher,
   ps.patch_region_size = patch_region_size;
   ps.syscall_offset = syscall_addr - jump_patch_start;
   char stub[STUB_PATCH_LENGTH];
+  PatchStub description;
   if (fake_syscall_number) {
     if (!build_x86_extended_jump_stub<FakeSyscallExtendedJumpPatch>(
             t, hook, following_instructions, following_length,
@@ -783,6 +914,7 @@ static bool patch_syscall_with_hook_x86ish(Monkeypatcher& patcher,
     ps.size = FakeSyscallExtendedJumpPatch::size;
     ps.safe_suffix =
         x86_safe_suffix_size<FakeSyscallExtendedJumpPatch>(instruction_length);
+    description = describe_stub<FakeSyscallExtendedJumpPatch>(ps, stub_patch);
   } else {
     if (!build_x86_extended_jump_stub<ExtendedJumpPatch>(
             t, hook, following_instructions, following_length,
@@ -797,6 +929,7 @@ static bool patch_syscall_with_hook_x86ish(Monkeypatcher& patcher,
     ps.size = ExtendedJumpPatch::size;
     ps.safe_suffix =
         x86_safe_suffix_size<ExtendedJumpPatch>(instruction_length);
+    description = describe_stub<ExtendedJumpPatch>(ps, stub_patch);
   }
   add_patched_syscall(patcher, ps);
 
@@ -827,6 +960,8 @@ static bool patch_syscall_with_hook_x86ish(Monkeypatcher& patcher,
   write_and_record_bytes(t, jump_patch_start, jump_patch.size(), jump_patch.data(), &ok);
   if (!ok) {
     LOG(warn) << "Couldn't write patch; errno=" << errno;
+  } else {
+    patcher.new_stubs.push_back(std::move(description));
   }
   return ok;
 }
@@ -934,6 +1069,9 @@ static bool patch_syscall_with_hook(Monkeypatcher& patcher, RecordTask* t,
                                     remote_code_ptr ip_of_instruction,
                                     size_t instruction_length,
                                     uint32_t fake_syscall_number) {
+  // Only describe the stub this patch creates. (aarch64 stubs aren't
+  // described yet.)
+  patcher.new_stubs.clear();
   RR_ARCH_FUNCTION(patch_syscall_with_hook_arch, t->arch(), patcher, t, hook,
                    ip_of_instruction, instruction_length, fake_syscall_number);
 }
