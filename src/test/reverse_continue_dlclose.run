@@ -1,0 +1,6 @@
+source `dirname $0`/util.sh
+# No gdb half: with glibc's SDT probes in ld.so, gdb only rereads the
+# library list at the probes after a change, so running backward over
+# dlclose it loses libm too, and rr can't make it reread the list.
+record $TESTNAME
+debug_lldb_only $TEST_PREFIX$TESTNAME_NO_BITNESS

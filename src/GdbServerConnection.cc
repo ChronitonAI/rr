@@ -525,6 +525,23 @@ bool GdbServerConnection::xfer(const char* name, char* args) {
     return true;
   }
 
+  if (!strcmp(name, "libraries-svr4")) {
+    if (strcmp(annex, "")) {
+      write_packet("E00");
+      return false;
+    }
+    if (strcmp(mode, "read")) {
+      write_packet("");
+      return false;
+    }
+
+    req = GdbRequest(DREQ_GET_LIBRARIES_SVR4);
+    req.target = query_thread;
+    req.mem().addr = offset;
+    req.mem().len = len;
+    return true;
+  }
+
   if (!strcmp(name, "siginfo")) {
     if (strcmp(annex, "")) {
       write_packet("E00");
@@ -709,6 +726,11 @@ bool GdbServerConnection::query(char* payload) {
                  ";ConditionalBreakpoints+"
                  ";vContSupported+"
                  ";QPassSignals+";
+    if (debugger_type == DebuggerType::LLDB) {
+      // gdb reads the link map itself. LLDB needs the list to resync its
+      // modules when a stop reply has "library:".
+      supported << ";qXfer:libraries-svr4:read+";
+    }
     if (features().reverse_execution) {
       supported << ";ReverseContinue+"
                    ";ReverseStep+";
@@ -1778,7 +1800,7 @@ void GdbServerConnection::send_stop_reply_packet(ExtendedTaskId thread, int sig,
   write_packet(sstr.str().c_str());
 }
 
-void GdbServerConnection::notify_stop(ExtendedTaskId thread, int sig,
+bool GdbServerConnection::notify_stop(ExtendedTaskId thread, int sig,
                                       const vector<ThreadInfo>& threads,
                                       const string& reason) {
   DEBUG_ASSERT(req.is_resume_request() || req.type == DREQ_INTERRUPT);
@@ -1788,7 +1810,7 @@ void GdbServerConnection::notify_stop(ExtendedTaskId thread, int sig,
     LOG(debug) << "discarding stop notification for signal " << sig 
                 << " on thread " << thread << " as specified by QPassSignal";
 
-    return;
+    return false;
   }
 
   if (tguid != thread.tguid) {
@@ -1796,7 +1818,7 @@ void GdbServerConnection::notify_stop(ExtendedTaskId thread, int sig,
                << " because we're debugging tgid " << tguid.tid();
     // Re-use the existing continue request to advance to
     // the next stop we're willing to tell gdb about.
-    return;
+    return false;
   }
 
   send_stop_reply_packet(thread, sig, threads, reason);
@@ -1817,6 +1839,7 @@ void GdbServerConnection::notify_stop(ExtendedTaskId thread, int sig,
   }
 
   consume_request();
+  return true;
 }
 
 void GdbServerConnection::notify_restart_failed() {
@@ -1855,6 +1878,14 @@ void GdbServerConnection::reply_get_auxv(const vector<uint8_t>& auxv) {
   } else {
     write_packet("E01");
   }
+
+  consume_request();
+}
+
+void GdbServerConnection::reply_get_libraries_svr4(const string& xml) {
+  DEBUG_ASSERT(DREQ_GET_LIBRARIES_SVR4 == req.type);
+
+  write_xfer_response(xml.data(), xml.size(), req.mem().addr, req.mem().len);
 
   consume_request();
 }

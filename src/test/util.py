@@ -208,8 +208,8 @@ def ok():
     send_debugger('y', 'y')
     clean_up()
 
-# Like ok(), but exits with status 77, which debug_gdb_only in util.sh
-# treats as a skipped gdb half.
+# Like ok(), but exits with status 77, which debug_gdb_only and
+# debug_lldb_only in util.sh treat as a skipped half.
 def skipped(why):
     print('NOTE: skipped:', why)
     ok()

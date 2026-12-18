@@ -77,6 +77,7 @@ GdbServer::GdbServer(std::unique_ptr<GdbServerConnection>& connection,
       stop_replaying_to_target(nullptr),
       interrupt_pending(false),
       exit_sigkill_pending(false),
+      report_library_changes(false),
       timeline_(timeline),
       emergency_debug_session(timeline ? nullptr : &t->session()),
       file_scope_pid(0) {
@@ -303,10 +304,165 @@ static vector<GdbServerConnection::ThreadInfo> thread_info(const Session& sessio
   return threads;
 }
 
+static string xml_escape(const string& s) {
+  string result;
+  for (char c : s) {
+    switch (c) {
+      case '&': result += "&amp;"; break;
+      case '<': result += "&lt;"; break;
+      case '>': result += "&gt;"; break;
+      case '"': result += "&quot;"; break;
+      case '\'': result += "&apos;"; break;
+      default: result += c; break;
+    }
+  }
+  return result;
+}
+
+static bool same_file_mapping(Task* t, remote_ptr<void> a, remote_ptr<void> b) {
+  if (!a || !b || !t->vm()->has_mapping(a) || !t->vm()->has_mapping(b)) {
+    return false;
+  }
+  const KernelMapping& ma = t->vm()->mapping_of(a).recorded_map;
+  const KernelMapping& mb = t->vm()->mapping_of(b).recorded_map;
+  return !ma.fsname().empty() && ma.fsname() == mb.fsname() &&
+         ma.device() == mb.device() && ma.inode() == mb.inode();
+}
+
+/**
+ * The qXfer:libraries-svr4 document for |t|'s address space: the link map
+ * that r_debug.r_map starts, finding r_debug through the executable's
+ * DT_DEBUG entry as LLDB and gdbserver do. The first entry, the executable,
+ * is left out. There's no main-lm attribute: LLDB would take it for the
+ * address of a pointer to r_debug. The dynamic linker's entry is named like
+ * the mapping at AT_BASE, as qMemoryRegionInfo names it, and the entry of
+ * the vdso (rr's librrpage during replay) at AT_SYSINFO_EHDR is named
+ * "[vdso]": those are the names under which LLDB loaded them, and LLDB
+ * unloads modules that a library list it rereads doesn't name.
+ */
+template <typename Arch> static string libraries_svr4_arch(Task* t) {
+  typedef typename Arch::unsigned_word Word;
+  const vector<uint8_t>& auxv = t->vm()->saved_auxv();
+  Word phdr = 0;
+  Word phnum = 0;
+  Word interpreter_base = 0;
+  Word vdso_base = 0;
+  for (size_t i = 0; i + 2 * sizeof(Word) <= auxv.size();
+       i += 2 * sizeof(Word)) {
+    Word pair[2];
+    memcpy(pair, auxv.data() + i, sizeof(pair));
+    if (pair[0] == AT_PHDR) {
+      phdr = pair[1];
+    } else if (pair[0] == AT_PHNUM) {
+      phnum = pair[1];
+    } else if (pair[0] == AT_BASE) {
+      interpreter_base = pair[1];
+    } else if (pair[0] == AT_SYSINFO_EHDR) {
+      vdso_base = pair[1];
+    }
+  }
+
+  stringstream result;
+  result << "<library-list-svr4 version=\"1.0\">";
+  bool ok = true;
+  vector<typename Arch::ElfPhdr> phdrs;
+  if (phdr && phnum) {
+    phdrs = t->read_mem(remote_ptr<typename Arch::ElfPhdr>(phdr), phnum, &ok);
+  }
+  // The executable's load bias, as ld.so computes it.
+  Word bias = 0;
+  for (auto& ph : phdrs) {
+    if (ph.p_type == PT_PHDR) {
+      bias = phdr - ph.p_vaddr;
+    }
+  }
+  remote_ptr<typename Arch::ElfDyn> dyn;
+  for (auto& ph : phdrs) {
+    if (ph.p_type == PT_DYNAMIC) {
+      dyn = Word(bias + ph.p_vaddr);
+    }
+  }
+  remote_ptr<typename Arch::r_debug> r_debug;
+  for (int i = 0; ok && dyn && i < 1000; ++i, ++dyn) {
+    auto entry = t->read_mem(dyn, &ok);
+    if (!ok || entry.d_tag == DT_NULL) {
+      break;
+    }
+    if (entry.d_tag == DT_DEBUG) {
+      r_debug = entry.d_val;
+      break;
+    }
+  }
+  remote_ptr<typename Arch::link_map> lm;
+  bool first = true;
+  if (ok && r_debug) {
+    lm = t->read_mem(REMOTE_PTR_FIELD(r_debug, r_map), &ok);
+  }
+  // Bound the walk in case the list is being modified or is corrupt.
+  for (int i = 0; ok && lm && i < 100000; ++i, first = false) {
+    auto entry = t->read_mem(lm, &ok);
+    if (!ok) {
+      break;
+    }
+    string name;
+    if (entry.l_name) {
+      name = t->read_c_str(entry.l_name.rptr(), &ok);
+    }
+    if (!ok) {
+      break;
+    }
+    remote_ptr<void> l_ld = entry.l_ld.rptr();
+    if (!first && !name.empty()) {
+      if (same_file_mapping(t, l_ld, vdso_base)) {
+        name = "[vdso]";
+      } else if (same_file_mapping(t, l_ld, interpreter_base)) {
+        name = t->vm()->mapping_of(interpreter_base).recorded_map.fsname();
+      }
+      result << "<library name=\"" << xml_escape(name) << "\" lm=\"0x"
+             << hex << lm.as_int() << "\" l_addr=\"0x"
+             << entry.l_addr.rptr().as_int() << "\" l_ld=\"0x"
+             << l_ld.as_int() << dec << "\"/>";
+    }
+    lm = entry.l_next.rptr();
+  }
+
+  result << "</library-list-svr4>";
+  return result.str();
+}
+
+static string libraries_svr4(Task* t) {
+  RR_ARCH_FUNCTION(libraries_svr4_arch, t->arch(), t);
+}
+
 void GdbServer::notify_stop_internal(const Session& session,
                                      ExtendedTaskId which, int sig,
                                      const string& reason) {
-  dbg->notify_stop(which, sig, thread_info(session), reason);
+  string libraries;
+  Task* t = report_library_changes ? session.find_task(which.tuid) : nullptr;
+  string full_reason = reason;
+  if (t) {
+    libraries = libraries_svr4(t);
+    if (libraries != reported_libraries) {
+      // LLDB rereads the library list (qXfer:libraries-svr4) and loads and
+      // unloads modules to match it.
+      full_reason += "library:;";
+    }
+  }
+  if (dbg->notify_stop(which, sig, thread_info(session), full_reason) && t) {
+    reported_libraries = libraries;
+  }
+}
+
+void GdbServer::start_reporting_library_changes() {
+  if (report_library_changes || !dbg->is_lldb()) {
+    return;
+  }
+  report_library_changes = true;
+  // LLDB knows the libraries of the stop it's resuming from.
+  Task* t = current_session().find_task(last_continue_task.tuid);
+  if (t) {
+    reported_libraries = libraries_svr4(t);
+  }
 }
 
 void GdbServer::dispatch_debugger_request(Session& session,
@@ -497,6 +653,10 @@ void GdbServer::dispatch_debugger_request(Session& session,
   switch (req.type) {
     case DREQ_GET_AUXV: {
       dbg->reply_get_auxv(target->vm()->saved_auxv());
+      return;
+    }
+    case DREQ_GET_LIBRARIES_SVR4: {
+      dbg->reply_get_libraries_svr4(libraries_svr4(target));
       return;
     }
     case DREQ_GET_MEM:
@@ -1241,6 +1401,10 @@ GdbRequest GdbServer::process_debugger_requests(ReportState state) {
   while (true) {
     GdbRequest req = dbg->get_request();
     req.suppress_debugger_stop = false;
+    if (req.is_resume_request() &&
+        req.cont().run_direction == RUN_BACKWARD) {
+      start_reporting_library_changes();
+    }
     try_lazy_reverse_singlesteps(req);
 
     if (req.type == DREQ_READ_SIGINFO) {

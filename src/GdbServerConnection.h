@@ -136,6 +136,10 @@ enum GdbRequestType {
   //
   // Uses .mem for offset/len.
   DREQ_READ_SIGINFO,
+  // LLDB wants the list of loaded libraries (qXfer:libraries-svr4:read).
+  //
+  // Uses .mem for offset/len.
+  DREQ_GET_LIBRARIES_SVR4,
   DREQ_SEARCH_MEM_BINARY,
   DREQ_MEM_INFO,
   DREQ_MEM_FIRST = DREQ_GET_MEM,
@@ -560,8 +564,10 @@ public:
    * Notify the host that a resume request has "finished", i.e., the
    * target has stopped executing for some reason.  |sig| is the signal
    * that stopped execution, or 0 if execution stopped otherwise.
+   * Returns false if the stop wasn't reported (QPassSignals, or another
+   * thread group).
    */
-  void notify_stop(ExtendedTaskId which, int sig,
+  bool notify_stop(ExtendedTaskId which, int sig,
                    const std::vector<ThreadInfo>& threads,
                    const std::string& reason);
 
@@ -583,6 +589,11 @@ public:
    * Reply with the target thread's executable file name
    */
   void reply_get_exec_file(const std::string& exec_file);
+
+  /**
+   * Reply with the qXfer:libraries-svr4 document |xml|.
+   */
+  void reply_get_libraries_svr4(const std::string& xml);
 
   /**
    * |alive| is true if the requested thread is alive, false if dead.
@@ -790,6 +801,7 @@ public:
   bool hwbreak_supported() const { return hwbreak_supported_; }
   bool swbreak_supported() const { return swbreak_supported_; }
   bool multiprocess_supported() const { return multiprocess_supported_; }
+  bool is_lldb() const { return debugger_type == DebuggerType::LLDB; }
 
   bool is_pass_signal(int sig);
 

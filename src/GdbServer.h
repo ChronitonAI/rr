@@ -169,6 +169,12 @@ private:
                             const std::string& reason = std::string());
 
   /**
+   * Called when LLDB asks to run backward: from now on, stop replies have
+   * "library:" when the library list has changed since the last stop.
+   */
+  void start_reporting_library_changes();
+
+  /**
    * Return the checkpoint stored as |checkpoint_id| or nullptr if there
    * isn't one.
    */
@@ -258,6 +264,14 @@ private:
   bool interrupt_pending;
   // True when a user has run to exit before attaching the debugger.
   bool exit_sigkill_pending;
+  // True once LLDB has run backward. LLDB's dynamic loader plugin only
+  // understands the r_debug states that the _dl_debug_state breakpoint
+  // reports in the order of forward execution, so after that we tell LLDB
+  // when to reread the library list.
+  bool report_library_changes;
+  // The qXfer:libraries-svr4 document at the last stop reported while
+  // |report_library_changes| is set.
+  std::string reported_libraries;
 
   // Exactly one of the following two pointers is null.
   ReplayTimeline* timeline_;

@@ -389,8 +389,11 @@ function debug_lldb_only { expectscript=$1; replayargs=$2
     RR_LOG_FILE=rr.log _RR_TRACE_DIR="$workdir" test-monitor $TIMEOUT test-monitor.output \
         python3 $TESTDIR/$expectscript.py --lldb \
         $RR_EXE $GLOBAL_OPTIONS replay $replayargs
-    if [[ $? == 0 ]]; then
+    exit_code=$?
+    if [[ $exit_code == 0 ]]; then
         passed_msg lldb
+    elif [[ $exit_code == 77 ]]; then
+        skipped_msg lldb
     else
         failed "debug script failed (lldb); see `pwd`/lldb_rr.log and `pwd`/test-monitor.output"
         echo "--------------------------------------------------"
