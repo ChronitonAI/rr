@@ -598,6 +598,399 @@ remote_code_ptr Monkeypatcher::stub_ip_for_patched_code_ip(Task* t,
       (safe_suffix_start(ps) + (pp - syscall_addr)).as_int());
 }
 
+namespace {
+
+/**
+ * An extended jump patch decoded from memory.
+ */
+struct DecodedExtendedJumpPatch {
+  size_t size;
+  // Offset of the syscall (or trapping) instruction.
+  size_t syscall_offset;
+  uint64_t return_addr;
+};
+
+typedef bool (*ExtendedJumpPatchDecoder)(const uint8_t* bytes, size_t len,
+                                         remote_ptr<uint8_t> addr,
+                                         DecodedExtendedJumpPatch* patch);
+
+/**
+ * Where the patch site's stack pointer is, at an instruction of an x86
+ * extended jump patch.
+ */
+enum X86PatchSiteSp {
+  // In the stack pointer.
+  SP_IN_SP,
+  // In stub_scratch_1, while the stack setup uses another stack.
+  SP_IN_STUB_SCRATCH_1,
+  // At the top of the stack the stack setup switched to.
+  SP_AT_TOP_OF_STACK,
+};
+
+struct X86StackSetupRegion {
+  // The region ends before this offset in the extended jump patch.
+  size_t end;
+  X86PatchSiteSp sp;
+};
+
+} // namespace
+
+// The stack setup at the start of X64SyscallStubExtendedJump and
+// X64TrapInstructionStubExtendedJump. After it, the patch site's stack
+// pointer is at the top of the stack until the 'popq %rsp' preceding the
+// syscall (or trapping) instruction has executed.
+static const X86StackSetupRegion x64_stack_setup[] = {
+  // movq %rsp,(stub_scratch_1); mov $saved_flags+2,%esp
+  { 13, SP_IN_SP },
+  // pushfw; movq (stub_scratch_1),%rsp
+  { 23, SP_IN_STUB_SCRATCH_1 },
+  // incl (alt_stack_nesting_level); cmpl $1,(alt_stack_nesting_level);
+  // jne dont_switch; movq (syscallbuf_stub_alt_stack),%rsp
+  { 48, SP_IN_SP },
+  // jmp after_adjust
+  { 50, SP_IN_STUB_SCRATCH_1 },
+  // dont_switch: subq $256,%rsp
+  { 57, SP_IN_SP },
+  // after_adjust: pushq (stub_scratch_1)
+  { 64, SP_IN_STUB_SCRATCH_1 },
+};
+static_assert(X64SyscallStubExtendedJump::stub_end == 93 &&
+                  X64TrapInstructionStubExtendedJump::stub_end == 98,
+              "x64_stack_setup must match assembly_templates.py");
+
+// The same for X86SyscallStubExtendedJump and
+// X86TrapInstructionStubExtendedJump.
+static const X86StackSetupRegion x86_stack_setup[] = {
+  // movl %esp,(stub_scratch_1); mov $saved_flags+2,%esp
+  { 11, SP_IN_SP },
+  // pushfw; movl (stub_scratch_1),%esp
+  { 19, SP_IN_STUB_SCRATCH_1 },
+  // incl (alt_stack_nesting_level); cmpl $1,(alt_stack_nesting_level);
+  // jne dont_switch; movl (syscallbuf_stub_alt_stack),%esp
+  { 41, SP_IN_SP },
+  // dont_switch: pushl (stub_scratch_1)
+  { 47, SP_IN_STUB_SCRATCH_1 },
+};
+static_assert(X86SyscallStubExtendedJump::stub_end == 75 &&
+                  X86TrapInstructionStubExtendedJump::stub_end == 80,
+              "x86_stack_setup must match assembly_templates.py");
+
+// The syscall instruction, 'int $0x80' and rdtsc are all 2 bytes long.
+template <typename ExtendedJumpPatch>
+static size_t x86_syscall_offset() {
+  return ExtendedJumpPatch::stub_end - STUB_PATCH_LENGTH - 2;
+}
+
+static bool decode_x64_extended_jump_patch(const uint8_t* bytes, size_t len,
+                                           remote_ptr<uint8_t>,
+                                           DecodedExtendedJumpPatch* patch) {
+  char stub[STUB_PATCH_LENGTH];
+  uint64_t jump_target;
+  uint32_t fake_syscall_no;
+  if (len >= X64SyscallStubExtendedJump::size &&
+      X64SyscallStubExtendedJump::match(bytes, &stub, &jump_target,
+                                        &patch->return_addr)) {
+    patch->size = X64SyscallStubExtendedJump::size;
+    patch->syscall_offset = x86_syscall_offset<X64SyscallStubExtendedJump>();
+    return true;
+  }
+  if (len >= X64TrapInstructionStubExtendedJump::size &&
+      X64TrapInstructionStubExtendedJump::match(bytes, &fake_syscall_no, &stub,
+                                                &jump_target,
+                                                &patch->return_addr)) {
+    patch->size = X64TrapInstructionStubExtendedJump::size;
+    patch->syscall_offset =
+        x86_syscall_offset<X64TrapInstructionStubExtendedJump>();
+    return true;
+  }
+  return false;
+}
+
+static bool decode_x86_extended_jump_patch(const uint8_t* bytes, size_t len,
+                                           remote_ptr<uint8_t> addr,
+                                           DecodedExtendedJumpPatch* patch) {
+  char stub[STUB_PATCH_LENGTH];
+  uint32_t trampoline_relative_addr;
+  uint32_t return_addr_relative;
+  uint32_t fake_syscall_no;
+  if (len >= X86SyscallStubExtendedJump::size &&
+      X86SyscallStubExtendedJump::match(bytes, &trampoline_relative_addr,
+                                        &stub, &return_addr_relative)) {
+    patch->size = X86SyscallStubExtendedJump::size;
+    patch->syscall_offset = x86_syscall_offset<X86SyscallStubExtendedJump>();
+    patch->return_addr =
+        (uint32_t)(addr.as_int() +
+                   X86SyscallStubExtendedJump::return_addr_relative_end +
+                   return_addr_relative);
+    return true;
+  }
+  if (len >= X86TrapInstructionStubExtendedJump::size &&
+      X86TrapInstructionStubExtendedJump::match(bytes, &fake_syscall_no,
+                                                &trampoline_relative_addr,
+                                                &stub,
+                                                &return_addr_relative)) {
+    patch->size = X86TrapInstructionStubExtendedJump::size;
+    patch->syscall_offset =
+        x86_syscall_offset<X86TrapInstructionStubExtendedJump>();
+    patch->return_addr =
+        (uint32_t)(addr.as_int() +
+                   X86TrapInstructionStubExtendedJump::return_addr_relative_end +
+                   return_addr_relative);
+    return true;
+  }
+  return false;
+}
+
+// See encode_extended_jump_aarch64.
+static bool decode_aarch64_extended_jump_patch(
+    const uint8_t* bytes, size_t len, remote_ptr<uint8_t>,
+    DecodedExtendedJumpPatch* patch) {
+  uint32_t insts[2];
+  if (len < sizeof(insts)) {
+    return false;
+  }
+  memcpy(insts, bytes, sizeof(insts));
+  // cmp x8, 1024; b.hi .Lnosys
+  if (insts[0] != 0xf110011f || (insts[1] & 0xff00001f) != 0x54000008) {
+    return false;
+  }
+  size_t svc_idx = 1 + ((insts[1] >> 5) & 0x7ffff);
+  // svc 0; b return_addr; .quad return_addr
+  size_t size = (svc_idx + 2) * 4 + 8;
+  uint32_t svc;
+  if (len < size) {
+    return false;
+  }
+  memcpy(&svc, bytes + svc_idx * 4, sizeof(svc));
+  if (svc != 0xd4000001) {
+    return false;
+  }
+  patch->size = size;
+  patch->syscall_offset = svc_idx * 4;
+  memcpy(&patch->return_addr, bytes + (svc_idx + 2) * 4,
+         sizeof(patch->return_addr));
+  return true;
+}
+
+/**
+ * Find the extended jump patch containing offset |ip_offset| of |page|, the
+ * contents of an extended jump page starting at |start|. Extended jump
+ * patches are allocated consecutively from the start of the page. Space that
+ * was allocated but not used, and the rest of the page, is zero, and no
+ * extended jump patch starts with a zero byte.
+ */
+static bool find_extended_jump_patch(const vector<uint8_t>& page,
+                                     remote_ptr<uint8_t> start,
+                                     size_t ip_offset,
+                                     ExtendedJumpPatchDecoder decode,
+                                     size_t* patch_offset,
+                                     DecodedExtendedJumpPatch* patch) {
+  size_t offset = 0;
+  while (offset <= ip_offset) {
+    if (!page[offset]) {
+      ++offset;
+      continue;
+    }
+    if (!decode(page.data() + offset, page.size() - offset, start + offset,
+                patch)) {
+      LOG(debug) << "Unknown extended jump patch at " << start + offset;
+      return false;
+    }
+    if (ip_offset < offset + patch->size) {
+      *patch_offset = offset;
+      return true;
+    }
+    offset += patch->size;
+  }
+  return false;
+}
+
+/**
+ * Read the word at |addr| in |t|'s preload thread-locals, which are only in
+ * |t|'s memory while |t| is the task that last ran.
+ */
+template <typename Arch>
+static bool read_preload_thread_local_word(Task* t, remote_ptr<void> addr,
+                                           uint64_t* value) {
+  remote_ptr<void> start = AddressSpace::preload_thread_locals_start();
+  typename Arch::unsigned_word word;
+  if (addr < start ||
+      addr + sizeof(word) > start + PRELOAD_THREAD_LOCALS_SIZE) {
+    return false;
+  }
+  memcpy(&word, t->fetch_preload_thread_locals() + (addr - start),
+         sizeof(word));
+  *value = word;
+  return true;
+}
+
+template <typename Arch>
+static bool x86_extended_jump_patch_caller(
+    Task* t, const vector<uint8_t>& page, remote_ptr<uint8_t> start,
+    size_t ip_offset, remote_ptr<void> sp, ExtendedJumpPatchDecoder decode,
+    const X86StackSetupRegion* stack_setup, size_t stack_setup_size,
+    const char* pc_name, const char* sp_name,
+    Monkeypatcher::ExtendedJumpPatchCaller* caller) {
+  size_t patch_offset;
+  DecodedExtendedJumpPatch patch;
+  if (!find_extended_jump_patch(page, start, ip_offset, decode, &patch_offset,
+                                &patch)) {
+    return false;
+  }
+  size_t offset = ip_offset - patch_offset;
+  X86PatchSiteSp where = SP_IN_SP;
+  if (offset < stack_setup[stack_setup_size - 1].end) {
+    for (size_t i = 0; i < stack_setup_size; ++i) {
+      if (offset < stack_setup[i].end) {
+        where = stack_setup[i].sp;
+        break;
+      }
+    }
+  } else if (offset < patch.syscall_offset) {
+    // The call to the syscall hook, and the pop restoring the stack pointer
+    // when the syscall hook returns there.
+    where = SP_AT_TOP_OF_STACK;
+  }
+  uint64_t caller_sp = sp.as_int();
+  switch (where) {
+    case SP_IN_SP:
+      break;
+    case SP_IN_STUB_SCRATCH_1: {
+      typedef preload_thread_locals<Arch> Locals;
+      remote_ptr<void> addr = AddressSpace::preload_thread_locals_start() +
+                              offsetof(Locals, stub_scratch_1);
+      if (!read_preload_thread_local_word<Arch>(t, addr, &caller_sp)) {
+        return false;
+      }
+      break;
+    }
+    case SP_AT_TOP_OF_STACK: {
+      bool ok = true;
+      caller_sp =
+          t->read_mem(sp.cast<typename Arch::unsigned_word>(), &ok);
+      if (!ok) {
+        return false;
+      }
+      break;
+    }
+  }
+  caller->stub_addr = remote_code_ptr((start + patch_offset).as_int());
+  caller->sp = caller_sp;
+  caller->regs.push_back(make_pair(pc_name, patch.return_addr));
+  caller->regs.push_back(make_pair(sp_name, caller_sp));
+  return true;
+}
+
+template <typename Arch>
+static bool find_extended_jump_patch_caller_arch(
+    Task* t, const vector<uint8_t>& page, remote_ptr<uint8_t> start,
+    size_t ip_offset, remote_ptr<void> sp,
+    Monkeypatcher::ExtendedJumpPatchCaller* caller);
+
+template <>
+bool find_extended_jump_patch_caller_arch<X64Arch>(
+    Task* t, const vector<uint8_t>& page, remote_ptr<uint8_t> start,
+    size_t ip_offset, remote_ptr<void> sp,
+    Monkeypatcher::ExtendedJumpPatchCaller* caller) {
+  return x86_extended_jump_patch_caller<X64Arch>(
+      t, page, start, ip_offset, sp, decode_x64_extended_jump_patch,
+      x64_stack_setup, array_length(x64_stack_setup), "rip", "rsp", caller);
+}
+
+template <>
+bool find_extended_jump_patch_caller_arch<X86Arch>(
+    Task* t, const vector<uint8_t>& page, remote_ptr<uint8_t> start,
+    size_t ip_offset, remote_ptr<void> sp,
+    Monkeypatcher::ExtendedJumpPatchCaller* caller) {
+  return x86_extended_jump_patch_caller<X86Arch>(
+      t, page, start, ip_offset, sp, decode_x86_extended_jump_patch,
+      x86_stack_setup, array_length(x86_stack_setup), "eip", "esp", caller);
+}
+
+/**
+ * The aarch64 extended jump patch doesn't change sp, but it stores x15 and
+ * x30 in the preload thread-locals and changes x8 (see
+ * encode_extended_jump_aarch64 and _syscall_hook_trampoline_raw):
+ *
+ *   0       cmp x8, 1024
+ *   1       b.hi .Lnosys
+ *   2       movk x8, preload_thread_locals >> 16, lsl 16
+ *   3       stp x15, x30, [x8, stub_scratch_2 - preload_thread_locals]
+ *   4       <mov the syscall hook's address to x30>
+ *   s-4     blr x30
+ *   s-3     ldp x15, x30, [x15]   // x15 is stub_scratch_2 here
+ *   s-2     b .Lreturn
+ *   s-1     ldp x15, x30, [x15]   // the bail path returns here
+ *   s       svc 0                 // .Lnosys
+ *   s+1     b return_addr         // .Lreturn
+ */
+template <>
+bool find_extended_jump_patch_caller_arch<ARM64Arch>(
+    Task* t, const vector<uint8_t>& page, remote_ptr<uint8_t> start,
+    size_t ip_offset, remote_ptr<void> sp,
+    Monkeypatcher::ExtendedJumpPatchCaller* caller) {
+  size_t patch_offset;
+  DecodedExtendedJumpPatch patch;
+  if (!find_extended_jump_patch(page, start, ip_offset,
+                                decode_aarch64_extended_jump_patch,
+                                &patch_offset, &patch)) {
+    return false;
+  }
+  size_t inst = (ip_offset - patch_offset) / 4;
+  size_t svc_inst = patch.syscall_offset / 4;
+  caller->stub_addr = remote_code_ptr((start + patch_offset).as_int());
+  caller->sp = sp;
+  caller->regs.push_back(make_pair("pc", patch.return_addr));
+  caller->regs.push_back(make_pair("sp", sp.as_int()));
+  // x15 and x30 are stored at this address in the thread-locals.
+  remote_ptr<void> saved_x15_x30;
+  if (inst >= 3 && inst < svc_inst - 3) {
+    // The movk has put the address of the thread-locals in the upper bits
+    // of x8, which held a syscall number <= 1024.
+    uint64_t x8 = t->regs().x(8);
+    caller->regs.push_back(make_pair("x8", x8 & ~uint64_t(0xffff0000)));
+    if (inst > 3) {
+      saved_x15_x30 = remote_ptr<void>(x8 + 8 * 13);
+    }
+  } else if (inst == svc_inst - 3 || inst == svc_inst - 1) {
+    saved_x15_x30 = AddressSpace::preload_thread_locals_start() + 8 * 13;
+  }
+  if (!saved_x15_x30.is_null()) {
+    uint64_t x15, x30;
+    if (!read_preload_thread_local_word<ARM64Arch>(t, saved_x15_x30, &x15) ||
+        !read_preload_thread_local_word<ARM64Arch>(t, saved_x15_x30 + 8,
+                                                   &x30)) {
+      return false;
+    }
+    caller->regs.push_back(make_pair("x15", x15));
+    caller->regs.push_back(make_pair("x30", x30));
+  }
+  return true;
+}
+
+/* static */ bool Monkeypatcher::find_extended_jump_patch_caller(
+    Task* t, remote_code_ptr ip, remote_ptr<void> sp,
+    ExtendedJumpPatchCaller* caller) {
+  remote_ptr<uint8_t> addr = ip.to_data_ptr<uint8_t>();
+  if (!t->vm()->has_mapping(addr) ||
+      !(t->vm()->mapping_flags_of(addr) &
+        AddressSpace::Mapping::IS_PATCH_STUBS)) {
+    return false;
+  }
+  const KernelMapping& m = t->vm()->mapping_of(addr).map;
+  remote_ptr<uint8_t> start = m.start().cast<uint8_t>();
+  vector<uint8_t> page(m.size());
+  if (t->read_bytes_fallible(start, page.size(), page.data()) !=
+      ssize_t(page.size())) {
+    return false;
+  }
+  // Debugger breakpoints may be in the extended jump patches.
+  t->vm()->replace_breakpoints_with_original_values(page.data(), page.size(),
+                                                    start);
+  RR_ARCH_FUNCTION(find_extended_jump_patch_caller_arch, t->arch(), t, page,
+                   start, addr - start, sp, caller);
+}
+
 remote_code_ptr Monkeypatcher::get_jump_stub_exit_breakpoint(remote_code_ptr ip,
                                                              RecordTask *t) {
   if (t->arch() != aarch64) {

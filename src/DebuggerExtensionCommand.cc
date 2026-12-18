@@ -2,6 +2,9 @@
 
 #include "DebuggerExtensionCommand.h"
 
+#include <sstream>
+
+#include "Monkeypatcher.h"
 #include "ReplayTask.h"
 #include "TraceFrame.h"
 #include "log.h"
@@ -173,6 +176,40 @@ static RefreshDebuggerExtensionCommand seek(
       return string("Seeked to event ") +
         to_string(gdb_server.timeline()->mark().time());
 });
+
+static bool parse_address(const string& str, uint64_t* value) {
+  char* end;
+  *value = strtoull(str.c_str(), &end, 0);
+  return !str.empty() && !*end;
+}
+
+static SimpleDebuggerExtensionCommand patch_stub_caller(
+    "rr-patch-stub-caller",
+    "Used by rr's unwinder for extended jump patches (syscall patch stubs).\n"
+    "Arguments: the pc and the stack pointer of a frame. If the pc is in an\n"
+    "extended jump patch, prints its address, the caller frame's stack\n"
+    "pointer and NAME=VALUE for each register whose value differs in the\n"
+    "caller frame.",
+    [](GdbServer& gdb_server, Task* t, const vector<string>& args) {
+      gdb_server.set_debugger_unwinds_patch_stubs();
+      uint64_t ip, sp;
+      if (args.size() != 2 || !parse_address(args[0], &ip) ||
+          !parse_address(args[1], &sp)) {
+        return string("Expected the pc and the stack pointer of a frame");
+      }
+      Monkeypatcher::ExtendedJumpPatchCaller caller;
+      if (!Monkeypatcher::find_extended_jump_patch_caller(
+              t, remote_code_ptr(ip), remote_ptr<void>(sp), &caller)) {
+        return string();
+      }
+      stringstream ss;
+      ss << hex << "0x" << caller.stub_addr.register_value() << " 0x"
+         << caller.sp.as_int();
+      for (const auto& reg : caller.regs) {
+        ss << " " << reg.first << "=0x" << reg.second;
+      }
+      return ss.str();
+    });
 
 static int gNextCheckpointId = 0;
 

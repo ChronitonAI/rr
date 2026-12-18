@@ -199,6 +199,35 @@ public:
    */
   remote_code_ptr stub_ip_for_patched_code_ip(Task* t, remote_code_ptr ip);
 
+  /**
+   * The caller of a frame in an extended jump patch, for debuggers: the frame
+   * of the patched code region, continuing at the extended jump patch's
+   * return address with the registers of the patch site.
+   */
+  struct ExtendedJumpPatchCaller {
+    // Start of the extended jump patch.
+    remote_code_ptr stub_addr;
+    // The stack pointer of the caller frame.
+    remote_ptr<void> sp;
+    // The registers whose values in the caller frame differ from their
+    // values in the extended jump patch frame, by their names in gdb's
+    // target description. Always includes the pc and the stack pointer.
+    std::vector<std::pair<const char*, uint64_t>> regs;
+  };
+
+  /**
+   * If |ip| is in an extended jump patch of |t|'s address space, compute the
+   * caller of the frame at |ip| whose stack pointer is |sp|, and return true.
+   * This decodes the extended jump patch from |t|'s memory, so it works
+   * during replay, where syscall_stub_list is empty. The stack pointer and
+   * the registers the extended jump patch saves in memory are only right for
+   * |t|'s innermost frame, which is the only place an extended jump patch
+   * frame can be: the syscall hooks' CFI skips the extended jump patch.
+   */
+  static bool find_extended_jump_patch_caller(Task* t, remote_code_ptr ip,
+                                              remote_ptr<void> sp,
+                                              ExtendedJumpPatchCaller* caller);
+
   // Return the breakpoint instruction (i.e. the last branch back to caller)
   // if we are on the exit path in the jump stub
   remote_code_ptr get_jump_stub_exit_breakpoint(remote_code_ptr ip,

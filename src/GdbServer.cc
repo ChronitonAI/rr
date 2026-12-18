@@ -23,6 +23,7 @@
 #include "DebuggerExtensionCommandHandler.h"
 #include "GdbServerExpression.h"
 #include "GdbServerRegister.h"
+#include "Monkeypatcher.h"
 #include "ReplaySession.h"
 #include "ReplayTask.h"
 #include "ScopedFd.h"
@@ -77,6 +78,7 @@ GdbServer::GdbServer(std::unique_ptr<GdbServerConnection>& connection,
       stop_replaying_to_target(nullptr),
       interrupt_pending(false),
       exit_sigkill_pending(false),
+      debugger_unwinds_patch_stubs(false),
       timeline_(timeline),
       emergency_debug_session(timeline ? nullptr : &t->session()),
       file_scope_pid(0) {
@@ -284,9 +286,16 @@ void GdbServer::maybe_intercept_mem_request(Task* target, const GdbRequest& req,
    * handle cases where the top-of-stack word is contained in a larger range.
    */
   size_t size = word_size(target->arch());
+  Monkeypatcher::ExtendedJumpPatchCaller caller;
   if (target->regs().sp().as_int() >= req.mem_.addr &&
       target->regs().sp().as_int() + size <= req.mem_.addr + result->size() &&
-      is_in_patch_stubs(target, target->ip())) {
+      is_in_patch_stubs(target, target->ip()) &&
+      // A debugger that gets the caller of the extended jump patch frame
+      // from rr needs the real word, e.g. the return address of a patched
+      // function that keeps it at the top of the stack.
+      !(debugger_unwinds_patch_stubs &&
+        Monkeypatcher::find_extended_jump_patch_caller(
+            target, target->ip(), target->regs().sp(), &caller))) {
     memset(result->data() + target->regs().sp().as_int() - req.mem_.addr, 0,
            size);
   }

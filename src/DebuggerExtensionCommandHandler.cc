@@ -173,6 +173,131 @@ class RRSetSuppressRunHook(gdb.Command):
 RRHookRun()
 RRSetSuppressRunHook()
 
+def rr_query(cmd_name, args):
+    """Send rr the command cmd_name with args for the selected thread and
+    return rr's response. This uses 'maint packet' like RRCmd, because
+    gdb.RemoteTargetConnection.send_packet switches threads, which unwinders
+    must not do."""
+    thread = gdb.selected_thread()
+    packet = ("maint packet qRRCmd:%s:%d" %
+        (cmd_name, -1 if thread is None else thread.ptid[1]))
+    for arg in args:
+        packet += ":" + hex_escape(arg)
+    rv = gdb.execute(packet, to_string=True)
+    rv_match = re.search(r'received: \\*"([^"\\]*)\\*"', rv, re.MULTILINE)
+    if not rv_match:
+        return ''
+    return hex_unescape(rv_match.group(1)).strip()
+
+try:
+    from gdb.unwinder import Unwinder as RRUnwinder
+    from gdb.unwinder import register_unwinder as rr_register_unwinder
+except ImportError:
+    RRUnwinder = None
+
+class RRFrameId(object):
+    def __init__(self, sp, pc):
+        self.sp = sp
+        self.pc = pc
+
+rr_pc_registers = {'i386:x86-64': 'rip', 'i386': 'eip', 'aarch64': 'pc'}
+rr_sp_registers = {'i386:x86-64': 'rsp', 'i386': 'esp', 'aarch64': 'sp'}
+# The general registers, for gdb versions without gdb.Architecture.registers.
+rr_general_registers = {
+    'i386:x86-64': ['rax', 'rbx', 'rcx', 'rdx', 'rsi', 'rdi', 'rbp', 'rsp'] +
+        ['r%d' % i for i in range(8, 16)] + ['rip', 'eflags'],
+    'i386': ['eax', 'ecx', 'edx', 'ebx', 'esp', 'ebp', 'esi', 'edi', 'eip',
+             'eflags'],
+    'aarch64': ['x%d' % i for i in range(31)] + ['sp', 'pc', 'cpsr'],
+}
+
+if RRUnwinder is not None:
+    class RRPatchStubUnwinder(RRUnwinder):
+        """Unwinds frames in rr's extended jump patches, the code that patched
+        syscalls jump to, which has no unwind info. rr computes their caller
+        frame: the patched code, with the registers of the patch site."""
+
+        def __init__(self):
+            RRUnwinder.__init__(self, 'rr-patch-stubs')
+            # rr's caller frame (or None) for (thread, pc, sp), until the
+            # inferior resumes or its state changes.
+            self.callers = {}
+            self.raw_registers = {}
+
+        def invalidate(self, *args):
+            self.callers.clear()
+
+        def registers(self, arch):
+            names = self.raw_registers.get(arch.name())
+            if names is None:
+                if hasattr(arch, 'registers'):
+                    names = [r.name for r in arch.registers('save')]
+                else:
+                    names = rr_general_registers.get(arch.name(), [])
+                self.raw_registers[arch.name()] = names
+            return names
+
+        def query(self, pc, sp):
+            try:
+                response = rr_query('rr-patch-stub-caller',
+                                    ['0x%x' % pc, '0x%x' % sp])
+                fields = response.split()
+                if len(fields) < 2:
+                    return None
+                regs = dict((name, int(value, 16)) for name, value in
+                            (field.split('=') for field in fields[2:]))
+                return (int(fields[0], 16), int(fields[1], 16), regs)
+            except (gdb.error, ValueError):
+                return None
+
+        def __call__(self, pending_frame):
+            arch = pending_frame.architecture()
+            pc = int(pending_frame.read_register(
+                rr_pc_registers.get(arch.name(), 'pc')))
+            # Extended jump patches are anonymous memory. Don't ask rr about
+            # code gdb has an objfile for.
+            progspace = gdb.current_progspace()
+            if hasattr(progspace, 'objfile_for_address'):
+                if progspace.objfile_for_address(pc) is not None:
+                    return None
+            elif (progspace.solib_name(pc) is not None or
+                  progspace.block_for_pc(pc) is not None):
+                return None
+            sp = int(pending_frame.read_register(
+                rr_sp_registers.get(arch.name(), 'sp')))
+            thread = gdb.selected_thread()
+            key = (None if thread is None else thread.ptid, pc, sp)
+            if key not in self.callers:
+                self.callers[key] = self.query(pc, sp)
+            caller = self.callers[key]
+            if caller is None:
+                return None
+            stub_addr, caller_sp, regs = caller
+            info = pending_frame.create_unwind_info(
+                RRFrameId(gdb.Value(caller_sp), gdb.Value(stub_addr)))
+            for name in self.registers(arch):
+                if name not in regs:
+                    info.add_saved_register(name,
+                                            pending_frame.read_register(name))
+            for name, value in regs.items():
+                reg_type = pending_frame.read_register(name).type
+                info.add_saved_register(name, gdb.Value(value).cast(reg_type))
+            return info
+
+    rr_patch_stub_unwinder = RRPatchStubUnwinder()
+    rr_register_unwinder(None, rr_patch_stub_unwinder, replace=True)
+    gdb.events.cont.connect(rr_patch_stub_unwinder.invalidate)
+    for rr_event in ['memory_changed', 'register_changed', 'new_inferior']:
+        if hasattr(gdb.events, rr_event):
+            getattr(gdb.events, rr_event).connect(
+                rr_patch_stub_unwinder.invalidate)
+else:
+    rr_patch_stub_unwinder = None
+
+def rr_invalidate_unwinders():
+    if rr_patch_stub_unwinder is not None:
+        rr_patch_stub_unwinder.invalidate()
+
 #Automatically push an history entry when the program execution stops
 #(signal, breakpoint).This is fired before an interactive prompt is shown.
 #Disabled for now since it's not fully working.
@@ -189,11 +314,13 @@ end
 
   ss << string(R"Delimiter(
 define hookpost-back
+python rr_invalidate_unwinders()
 maintenance flush register-cache
 frame
 end
 
 define hookpost-forward
+python rr_invalidate_unwinders()
 maintenance flush register-cache
 frame
 end
