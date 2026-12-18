@@ -657,6 +657,7 @@ set(RR_SOURCES
   src/Monkeypatcher.cc
   src/MvCommand.cc
   src/PackCommand.cc
+  src/PatchStubCaller.cc
   src/PerfCounters.cc
   src/PerfCounterBuffers.cc
   src/PidFdMonitor.cc
@@ -1750,6 +1751,8 @@ set(TESTS_WITH_PROGRAM
   exit_group
   exit_race
   exit_status
+  extended_jump_patch_bt
+  extended_jump_patch_stepi
   x86/explicit_checkpoints
   fd_limit
   fork_stress
