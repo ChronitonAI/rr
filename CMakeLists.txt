@@ -1807,6 +1807,7 @@ set(TESTS_WITH_PROGRAM
   overflow_branch_counter
   pack
   patch_page_end
+  patch_stub_bt
   x86/patch_40_80_f6_81
   x86/patch_pc_rel
   patch_syscall_killed_task
