@@ -4,11 +4,14 @@
 //! $RR_DIALOGUE_RR, else `rr` on $PATH) that can record on this machine and
 //! includes the fix for rr's gdb extension commands under MI.
 //!
-//! The recording has four threads, then a ~5 s busy loop (`spin`) with no
-//! system calls. Replaying through that loop is the slow command used to test
-//! interrupts. rr only acts on an interrupt at the next trace event, which is
-//! usually after the loop, but a recording can have an event inside it (e.g.
-//! if recording was preempted), so tests mustn't rely on the loop's length.
+//! The recording has four threads, then a busy loop (`spin`) with no system
+//! calls that takes a few seconds (about 4 s on CI's machines). Replaying
+//! through that loop is the slow command used to test interrupts. rr only acts
+//! on an interrupt at the next trace event, which is usually after the loop,
+//! but a recording can have an event inside it (e.g. if recording was
+//! preempted), so tests mustn't rely on the loop's length. They do need it to
+//! replay well within the 15 s that `rr-dialogue stop` gives an interrupted
+//! command to stop, on slower machines and with replays sharing CPUs too.
 //!
 //! Every test uses its own session directory, so they can run in parallel.
 //! Replays use `--bind-to-cpu=any` so that they spread across CPUs instead of
@@ -25,7 +28,7 @@ use std::time::{Duration, Instant};
 use rustix::process::{Pid, Signal};
 
 const BIN: &str = env!("CARGO_BIN_EXE_rr-dialogue");
-const SPIN_ITERS: &str = "5000000000";
+const SPIN_ITERS: &str = "2000000000";
 /// rr replay option letting concurrent replays run on different CPUs.
 const BIND_ANY: &str = "--bind-to-cpu=any";
 
