@@ -1,0 +1,13 @@
+source `dirname $0`/util.sh
+
+# Debug the replay in a new PID namespace in which a process that isn't part
+# of the recording has the recorded pid, as when the trace was recorded in
+# another container.
+record breakpoint$bitness
+pid=$(do_ps | awk 'NR == 2 { print $1 }')
+if ! bash $TESTDIR/pid_in_use.sh $pid true; then
+    skipped_msg "can't give pid $pid to another process"
+    exit
+fi
+RR_EXE="bash $TESTDIR/pid_in_use.sh $pid $RR_EXE"
+debug
