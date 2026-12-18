@@ -312,6 +312,47 @@ static SignalResolvedDisposition from_trace_disposition(
   }
 }
 
+static trace::PatchStubCfaRule::Kind to_trace_cfa_kind(
+    PatchStubCfaRule::Kind kind) {
+  switch (kind) {
+    case PatchStubCfaRule::SP_PLUS:
+      return trace::PatchStubCfaRule::Kind::SP_PLUS;
+    case PatchStubCfaRule::DEREF_SP_PLUS:
+      return trace::PatchStubCfaRule::Kind::DEREF_SP_PLUS;
+    case PatchStubCfaRule::DEREF_ADDR:
+      return trace::PatchStubCfaRule::Kind::DEREF_ADDR;
+  }
+  FATAL() << "Unknown CFA rule kind";
+  return trace::PatchStubCfaRule::Kind::SP_PLUS;
+}
+
+static PatchStubCfaRule::Kind from_trace_cfa_kind(
+    trace::PatchStubCfaRule::Kind kind) {
+  switch (kind) {
+    case trace::PatchStubCfaRule::Kind::SP_PLUS:
+      return PatchStubCfaRule::SP_PLUS;
+    case trace::PatchStubCfaRule::Kind::DEREF_SP_PLUS:
+      return PatchStubCfaRule::DEREF_SP_PLUS;
+    case trace::PatchStubCfaRule::Kind::DEREF_ADDR:
+      return PatchStubCfaRule::DEREF_ADDR;
+  }
+  FATAL() << "Unknown CFA rule kind in trace";
+  return PatchStubCfaRule::SP_PLUS;
+}
+
+static PatchStub from_trace_patch_stub(trace::PatchStub::Reader s) {
+  PatchStub stub;
+  stub.start = s.getStart();
+  stub.size = s.getSize();
+  stub.patch_addr = s.getPatchAddr();
+  stub.return_addr = s.getReturnAddr();
+  for (auto r : s.getCfaRules()) {
+    stub.cfa_rules.push_back(
+        { r.getOffset(), from_trace_cfa_kind(r.getKind()), r.getValue() });
+  }
+  return stub;
+}
+
 static trace::SyscallState to_trace_syscall_state(SyscallState state) {
   switch (state) {
     case ENTERING_SYSCALL_PTRACE:
@@ -465,6 +506,20 @@ void TraceWriter::write_frame(RecordTask* t, const Event& ev,
         event.setPatchAfterSyscall(Void());
       } else {
         event.setPatchSyscall(Void());
+      }
+      for (const PatchStub& stub : ev.PatchSyscall().stubs) {
+        auto s = frame.initPatchStub();
+        s.setStart(stub.start.as_int());
+        s.setSize(stub.size);
+        s.setPatchAddr(stub.patch_addr.as_int());
+        s.setReturnAddr(stub.return_addr.as_int());
+        auto rules = s.initCfaRules(stub.cfa_rules.size());
+        for (size_t i = 0; i < stub.cfa_rules.size(); ++i) {
+          const PatchStubCfaRule& r = stub.cfa_rules[i];
+          rules[i].setOffset(r.offset);
+          rules[i].setKind(to_trace_cfa_kind(r.kind));
+          rules[i].setValue(r.value);
+        }
       }
       break;
     case EV_SYSCALLBUF_ABORT_COMMIT:
@@ -762,7 +817,39 @@ TraceFrame TraceReader::read_frame(FrameTime skip_before) {
       break;
   }
 
+  if (ret.ev.type() == EV_PATCH_SYSCALL && frame.hasPatchStub()) {
+    ret.ev.PatchSyscall().stubs.push_back(
+        from_trace_patch_stub(frame.getPatchStub()));
+  }
+
   return ret;
+}
+
+FrameTime TraceReader::read_frame_patch_stubs(pid_t* tid,
+                                              vector<PatchStub>* stubs,
+                                              bool* creates_stub) {
+  auto& events = reader(EVENTS);
+  word buf[reasonable_frame_message_words];
+  CompressedReaderInputStream stream(events);
+  PackedMessageReader frame_msg(stream, ReaderOptions(), buf);
+  tick_time();
+  trace::Frame::Reader frame = frame_msg.getRoot<trace::Frame>();
+  *tid = i32_to_tid(frame.getTid());
+  switch (frame.getEvent().which()) {
+    case trace::Frame::Event::PATCH_SYSCALL:
+    case trace::Frame::Event::PATCH_AFTER_SYSCALL:
+    case trace::Frame::Event::PATCH_TRAPPING_INSTRUCTION:
+      *creates_stub = true;
+      break;
+    default:
+      *creates_stub = false;
+      break;
+  }
+  stubs->clear();
+  if (frame.hasPatchStub()) {
+    stubs->push_back(from_trace_patch_stub(frame.getPatchStub()));
+  }
+  return time();
 }
 
 void TraceWriter::write_task_event(const TraceTaskEvent& event) {

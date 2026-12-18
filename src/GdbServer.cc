@@ -23,6 +23,7 @@
 #include "DebuggerExtensionCommandHandler.h"
 #include "GdbServerExpression.h"
 #include "GdbServerRegister.h"
+#include "PatchStubElf.h"
 #include "ReplaySession.h"
 #include "ReplayTask.h"
 #include "ScopedFd.h"
@@ -282,13 +283,329 @@ void GdbServer::maybe_intercept_mem_request(Task* target, const GdbRequest& req,
    * address and sets a breakpoint there, potentially corrupting program data.
    * gdb sometimes reads a whole block of memory around the stack pointer so
    * handle cases where the top-of-stack word is contained in a larger range.
+   * Not in stubs we describe with CFI (see PreloadWithStubs): unwinding the
+   * caller reads that word wherever the stub hasn't switched stacks yet.
    */
   size_t size = word_size(target->arch());
   if (target->regs().sp().as_int() >= req.mem_.addr &&
       target->regs().sp().as_int() + size <= req.mem_.addr + result->size() &&
-      is_in_patch_stubs(target, target->ip())) {
+      is_in_patch_stubs(target, target->ip()) &&
+      !describes_patch_stub(target, target->ip())) {
     memset(result->data() + target->regs().sp().as_int() - req.mem_.addr, 0,
            size);
+  }
+  intercept_preload_name_read(target, req, result);
+}
+
+/* Copy |value| (|size| bytes at |addr|) over the part of the memory read
+ * |result| (of |req|) that it overlaps. Returns whether it overlaps. */
+static bool overlay_mem(const GdbRequest& req, vector<uint8_t>* result,
+                        remote_ptr<void> addr, const void* value,
+                        size_t size) {
+  uint64_t start = max(req.mem().addr, (uintptr_t)addr.as_int());
+  uint64_t end = min(req.mem().addr + result->size(), addr.as_int() + size);
+  if (start >= end) {
+    return false;
+  }
+  memcpy(result->data() + (start - req.mem().addr),
+         (const uint8_t*)value + (start - addr.as_int()), end - start);
+  return true;
+}
+
+static uint64_t fnv1a(const vector<uint8_t>& data) {
+  uint64_t h = 0xcbf29ce484222325ULL;
+  for (uint8_t b : data) {
+    h = (h ^ b) * 0x100000001b3ULL;
+  }
+  return h;
+}
+
+static bool read_whole_file(const string& path, vector<uint8_t>* out) {
+  ScopedFd fd(path.c_str(), O_RDONLY);
+  if (!fd.is_open()) {
+    return false;
+  }
+  struct stat st;
+  if (fstat(fd, &st) < 0) {
+    return false;
+  }
+  out->resize(st.st_size);
+  return read_to_end(fd, 0, out->data(), out->size()) == (ssize_t)out->size();
+}
+
+/**
+ * The lowest p_vaddr of a PT_LOAD of the ELF file |file|, rounded down to a
+ * page, or -1.
+ */
+template <typename Ehdr, typename Phdr>
+static int64_t first_load_vaddr(const vector<uint8_t>& file) {
+  Ehdr eh;
+  if (file.size() < sizeof(eh)) {
+    return -1;
+  }
+  memcpy(&eh, file.data(), sizeof(eh));
+  if (eh.e_phentsize != sizeof(Phdr) || eh.e_phoff > file.size() ||
+      (file.size() - eh.e_phoff) / sizeof(Phdr) < eh.e_phnum) {
+    return -1;
+  }
+  int64_t ret = -1;
+  for (size_t i = 0; i < eh.e_phnum; ++i) {
+    Phdr ph;
+    memcpy(&ph, file.data() + eh.e_phoff + i * sizeof(Phdr), sizeof(ph));
+    if (ph.p_type == PT_LOAD && (ret < 0 || (int64_t)ph.p_vaddr < ret)) {
+      ret = ph.p_vaddr;
+    }
+  }
+  return ret < 0 ? ret : (ret & ~int64_t(page_size() - 1));
+}
+
+static bool is_preload_lib_name(const string& path) {
+  size_t slash = path.rfind('/');
+  string name = path.substr(slash == string::npos ? 0 : slash + 1);
+  return name == SYSCALLBUF_LIB_FILENAME || name == SYSCALLBUF_LIB_FILENAME_32;
+}
+
+GdbServer::PreloadWithStubs* GdbServer::preload_with_stubs_for(Task* t) {
+  if (!timeline_) {
+    return nullptr;
+  }
+  FrameTime key = t->vm()->creation_frame_time();
+  if (!key) {
+    return nullptr;
+  }
+  PreloadWithStubs& p = preload_with_stubs[key];
+  if (p.ready) {
+    return p.path.empty() ? nullptr : &p;
+  }
+  const vector<PatchStub>& stubs =
+      timeline_->current_session().all_patch_stubs(*t->vm());
+  if (stubs.empty()) {
+    // Nothing to describe (e.g. an old recording).
+    p.ready = true;
+    return nullptr;
+  }
+  // librrpreload's first mapping. Until the dynamic linker maps it, the
+  // debugger has no entry for it to read.
+  const AddressSpace::Mapping* preload = nullptr;
+  for (const auto& m : t->vm()->maps()) {
+    if (m.recorded_map.file_offset_bytes() ||
+        !is_preload_lib_name(m.recorded_map.fsname())) {
+      continue;
+    }
+    preload = &m;
+    break;
+  }
+  if (!preload) {
+    return nullptr;
+  }
+  p.ready = true;
+  // The file this replay mapped (it may be the trace's copy).
+  vector<uint8_t> original;
+  if (!read_whole_file(preload->map.fsname(), &original) &&
+      !read_whole_file(preload->recorded_map.fsname(), &original)) {
+    LOG(warn) << "Can't read " << preload->recorded_map.fsname();
+    return nullptr;
+  }
+  int64_t first_vaddr = t->arch() == x86 ?
+      first_load_vaddr<Elf32_Ehdr, Elf32_Phdr>(original) :
+      first_load_vaddr<Elf64_Ehdr, Elf64_Phdr>(original);
+  if (first_vaddr < 0) {
+    return nullptr;
+  }
+  p.bias = preload->map.start() - first_vaddr;
+  p.stubs = stubs;
+  sort(p.stubs.begin(), p.stubs.end(),
+       [](const PatchStub& a, const PatchStub& b) { return a.start < b.start; });
+  vector<uint8_t> image = preload_elf_with_patch_stubs(
+      t->arch(), original, p.bias.as_int(), p.stubs);
+  if (image.empty()) {
+    return nullptr;
+  }
+
+  // Name it by its contents: the debugger (BFD) may reopen a file, so we
+  // never change one. Keep librrpreload's file name.
+  if (preload_with_stubs_dir.empty()) {
+    string dir = string(tmp_dir()) + "/rr-preload-XXXXXX";
+    if (!mkdtemp(&dir[0])) {
+      LOG(warn) << "Can't create " << dir;
+      return nullptr;
+    }
+    preload_with_stubs_dir = dir;
+  }
+  char hash[17];
+  sprintf(hash, "%016llx", (unsigned long long)fnv1a(image));
+  string subdir = preload_with_stubs_dir + "/" + hash;
+  const string& recorded = preload->recorded_map.fsname();
+  string path = subdir + recorded.substr(recorded.rfind('/'));
+  if (access(path.c_str(), F_OK)) {
+    mkdir(subdir.c_str(), 0700);
+    ScopedFd fd(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (!fd.is_open() ||
+        write(fd, image.data(), image.size()) != (ssize_t)image.size()) {
+      LOG(warn) << "Can't write " << path;
+      return nullptr;
+    }
+    preload_with_stubs_files.push_back(path);
+    preload_with_stubs_files.push_back(subdir);
+  }
+  p.path_addr = allocate_debugger_mem(t->thread_group()->tguid(),
+                                      path.size() + 1, PROT_READ);
+  if (p.path_addr.is_null() ||
+      !write_debugger_mem(t->thread_group()->tguid(),
+                          MemoryRange(p.path_addr, path.size() + 1),
+                          (const uint8_t*)path.c_str())) {
+    return nullptr;
+  }
+  p.path = path;
+  LOG(debug) << "Describing " << p.stubs.size()
+             << " extended jump patches as part of " << recorded << " in "
+             << path;
+  return &p;
+}
+
+/**
+ * Find librrpreload's entry in the dynamic linker's link map (the initial
+ * namespace's, from ld.so's _r_debug).
+ */
+bool GdbServer::find_preload_link_map_entry(Task* t, PreloadWithStubs& p) {
+  if (p.entry_search_stop == num_stops) {
+    // The link map can't have changed since we last looked.
+    return false;
+  }
+  p.entry_search_stop = num_stops;
+  size_t word = word_size(t->arch());
+  auto read_word = [&](remote_ptr<void> addr, uint64_t* value) {
+    *value = 0;
+    return t->read_bytes_fallible(addr, word, value) == (ssize_t)word;
+  };
+  if (p.r_debug.is_null()) {
+    // AT_BASE. (AddressSpace::saved_interpreter_base() assumes a 64-bit
+    // auxv.)
+    remote_ptr<void> interp_base;
+    const vector<uint8_t>& auxv = t->vm()->saved_auxv();
+    for (size_t i = 0; i + 2 * word <= auxv.size(); i += 2 * word) {
+      uint64_t type = 0;
+      uint64_t value = 0;
+      memcpy(&type, auxv.data() + i, word);
+      memcpy(&value, auxv.data() + i + word, word);
+      if (type == AT_BASE) {
+        interp_base = value;
+        break;
+      }
+    }
+    if (interp_base.is_null() || !t->vm()->has_mapping(interp_base)) {
+      return false;
+    }
+    const AddressSpace::Mapping& m = t->vm()->mapping_of(interp_base);
+    ScopedFd ld(m.map.fsname().c_str(), O_RDONLY);
+    if (!ld.is_open()) {
+      ld = ScopedFd(m.recorded_map.fsname().c_str(), O_RDONLY);
+    }
+    if (!ld.is_open()) {
+      return false;
+    }
+    ElfFileReader reader(ld, t->arch());
+    SymbolTable syms = reader.read_symbols(".dynsym", ".dynstr");
+    for (size_t i = 0; i < syms.size(); ++i) {
+      if (syms.is_name(i, "_r_debug")) {
+        p.r_debug = interp_base + syms.addr(i);
+        break;
+      }
+    }
+    if (p.r_debug.is_null()) {
+      return false;
+    }
+  }
+  // struct r_debug { int r_version; struct link_map* r_map; ... }
+  // struct link_map { l_addr, l_name, l_ld, l_next, l_prev ... }
+  uint64_t lm;
+  if (!read_word(p.r_debug + word, &lm)) {
+    return false;
+  }
+  for (int i = 0; lm && i < 100000; ++i) {
+    uint64_t l_addr, l_name;
+    if (!read_word(lm, &l_addr) || !read_word(lm + word, &l_name)) {
+      return false;
+    }
+    if (l_addr == p.bias.as_int()) {
+      bool ok = true;
+      string name = t->read_c_str(l_name, &ok);
+      if (ok && is_preload_lib_name(name)) {
+        p.link_map_entry = lm;
+        LOG(debug) << "librrpreload's link_map is at " << p.link_map_entry;
+        return true;
+      }
+    }
+    if (!read_word(lm + 3 * word, &lm)) {
+      return false;
+    }
+  }
+  return false;
+}
+
+void GdbServer::intercept_preload_name_read(Task* t, const GdbRequest& req,
+                                            vector<uint8_t>* result) {
+  PreloadWithStubs* p = preload_with_stubs_for(t);
+  if (!p) {
+    return;
+  }
+  if (p->link_map_entry.is_null() && !find_preload_link_map_entry(t, *p)) {
+    return;
+  }
+  size_t word = word_size(t->arch());
+  remote_ptr<void> l_name = p->link_map_entry + word;
+  if (req.mem().addr >= l_name.as_int() + word ||
+      req.mem().addr + result->size() <= l_name.as_int()) {
+    return;
+  }
+  // The entry might not exist yet (reverse execution to before the dynamic
+  // linker created it).
+  uint64_t l_addr = 0;
+  if (t->read_bytes_fallible(p->link_map_entry, word, &l_addr) !=
+          (ssize_t)word ||
+      l_addr != p->bias.as_int()) {
+    return;
+  }
+  uint64_t value = p->path_addr.as_int();
+  if (overlay_mem(req, result, l_name, &value, word)) {
+    p->name_read = true;
+  }
+}
+
+/**
+ * Whether the debugger has read our description of the extended jump patch
+ * at |ip|.
+ */
+bool GdbServer::describes_patch_stub(Task* t, remote_code_ptr ip) {
+  if (!timeline_) {
+    return false;
+  }
+  auto it = preload_with_stubs.find(t->vm()->creation_frame_time());
+  if (it == preload_with_stubs.end() || !it->second.name_read) {
+    return false;
+  }
+  const vector<PatchStub>& stubs = it->second.stubs;
+  remote_ptr<uint8_t> addr = ip.to_data_ptr<uint8_t>();
+  auto s = upper_bound(stubs.begin(), stubs.end(), addr,
+                       [](remote_ptr<uint8_t> a, const PatchStub& stub) {
+                         return a < stub.start;
+                       });
+  if (s == stubs.begin()) {
+    return false;
+  }
+  --s;
+  return addr < s->start + s->size;
+}
+
+GdbServer::~GdbServer() {
+  // Each file, then its directory.
+  for (const string& path : preload_with_stubs_files) {
+    if (unlink(path.c_str()) < 0) {
+      rmdir(path.c_str());
+    }
+  }
+  if (!preload_with_stubs_dir.empty()) {
+    rmdir(preload_with_stubs_dir.c_str());
   }
 }
 
@@ -306,6 +623,7 @@ static vector<GdbServerConnection::ThreadInfo> thread_info(const Session& sessio
 void GdbServer::notify_stop_internal(const Session& session,
                                      ExtendedTaskId which, int sig,
                                      const string& reason) {
+  ++num_stops;
   dbg->notify_stop(which, sig, thread_info(session), reason);
 }
 
@@ -2045,7 +2363,16 @@ int GdbServer::open_file(Session& session, Task* continue_task, const std::strin
 
   LOG(debug) << "Trying to open " << file_name;
 
-  if (file_name.substr(0, 6) == "/proc/") {
+  for (const auto& kv : preload_with_stubs) {
+    if (!kv.second.path.empty() && kv.second.path == file_name) {
+      // Our copy of librrpreload (see PreloadWithStubs).
+      contents = ScopedFd(file_name.c_str(), O_RDONLY);
+      break;
+    }
+  }
+  if (contents.is_open()) {
+    // Registered below.
+  } else if (file_name.substr(0, 6) == "/proc/") {
     char* tid_end;
     long tid = strtol(file_name.c_str() + 6, &tid_end, 10);
     if (*tid_end != '/') {

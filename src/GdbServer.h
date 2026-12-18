@@ -90,6 +90,8 @@ public:
 
   void expect_phantom_continue() { dbg->expect_phantom_continue(); }
 
+  ~GdbServer();
+
 private:
   GdbServer(std::unique_ptr<GdbServerConnection>& connection, Task* t,
             ReplayTimeline* timeline, const Target& target);
@@ -323,6 +325,46 @@ private:
   std::unordered_map<int, SavedRegisters> saved_register_states;
 
   std::vector<GdbServerRegister> register_description;
+
+  /**
+   * We describe the debuggee's extended jump patches to the debugger as if
+   * they were part of librrpreload, from the start: when the debugger reads
+   * librrpreload's entry in the dynamic linker's link map, its l_name reads
+   * as the path of a copy of librrpreload (in |preload_with_stubs_dir|) that
+   * also has segments, symbols and CFI for every patch its address space
+   * ever gets (see ReplaySession::all_patch_stubs and
+   * preload_elf_with_patch_stubs). The description never changes, so
+   * reverse execution and restarts need nothing.
+   */
+  struct PreloadWithStubs {
+    // Whether we've decided what to describe.
+    bool ready = false;
+    // The copy of librrpreload, if there's anything to describe.
+    std::string path;
+    // librrpreload's load bias.
+    remote_ptr<void> bias;
+    // The patches it describes, sorted by start address.
+    std::vector<PatchStub> stubs;
+    // Where the debugger reads |path| (debugger memory).
+    remote_ptr<void> path_addr;
+    // ld.so's _r_debug, and librrpreload's link_map entry, once found.
+    remote_ptr<void> r_debug;
+    remote_ptr<void> link_map_entry;
+    // The stop at which we last looked for the entry.
+    uint64_t entry_search_stop = UINT64_MAX;
+    // Whether the debugger has read the entry's l_name.
+    bool name_read = false;
+  };
+  // By AddressSpace::creation_frame_time().
+  std::map<FrameTime, PreloadWithStubs> preload_with_stubs;
+  std::string preload_with_stubs_dir;
+  std::vector<std::string> preload_with_stubs_files;
+  uint64_t num_stops = 0;
+  PreloadWithStubs* preload_with_stubs_for(Task* t);
+  bool find_preload_link_map_entry(Task* t, PreloadWithStubs& p);
+  void intercept_preload_name_read(Task* t, const GdbRequest& req,
+                                   std::vector<uint8_t>* result);
+  bool describes_patch_stub(Task* t, remote_code_ptr ip);
 };
 
 } // namespace rr

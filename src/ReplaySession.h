@@ -355,6 +355,15 @@ public:
   static void delete_range(ReplaySession::MemoryRanges& ranges,
                            const MemoryRange& r);
 
+  /**
+   * All the extended jump patches that patch events in the trace create in
+   * |vm| over its lifetime, plus those it inherits at a fork, in creation
+   * order: the past and the future ones. Empty for recordings that don't
+   * describe their patches. The first call reads the whole trace (see
+   * scan_patch_stubs()); clones of this session share the result.
+   */
+  const std::vector<PatchStub>& all_patch_stubs(const AddressSpace& vm);
+
   MemoryRange remix_module_range() const { return remix_module_range_; }
 
   double get_trace_start_time();
@@ -501,6 +510,14 @@ private:
 
   std::shared_ptr<MemoryRanges> always_free_address_space_fast;
   std::shared_ptr<MemoryRanges> always_free_address_space_accurate;
+
+  void scan_patch_stubs();
+  struct PatchStubsByAddressSpace {
+    bool scanned = false;
+    // By AddressSpace::creation_frame_time().
+    std::map<FrameTime, std::vector<PatchStub>> stubs;
+  };
+  std::shared_ptr<PatchStubsByAddressSpace> patch_stubs_by_vm;
 };
 
 void emergency_check_intel_pt(ReplayTask* t, std::ostream& stream);

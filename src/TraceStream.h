@@ -424,6 +424,17 @@ public:
   TraceFrame read_frame(FrameTime skip_before = 0);
 
   /**
+   * Read only the tid and the recorded extended jump patches (see
+   * PatchSyscallEvent::stubs) of the next frame, and return its time. Sets
+   * |*creates_stub| if the frame is a patch event that creates a stub (all
+   * but the vsyscall patch). Much cheaper than read_frame(), but it doesn't
+   * maintain what read_frame() keeps for reading the frame's data, so only
+   * use it on a reader that reads nothing else.
+   */
+  FrameTime read_frame_patch_stubs(pid_t* tid, std::vector<PatchStub>* stubs,
+                                   bool* creates_stub);
+
+  /**
    * Read the next mapped region descriptor and return it.
    * Also returns where to get the mapped data in |*data|, if it's non-null.
    * If |found| is non-null, set |*found| to indicate whether a descriptor

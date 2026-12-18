@@ -4,6 +4,7 @@
 
 #include "ReplaySession.h"
 
+#include <elf.h>
 #include <linux/futex.h>
 #include <syscall.h>
 #include <sys/prctl.h>
@@ -18,6 +19,7 @@
 #include "ProcessorTraceDecoder.h"
 #include "processor_trace_check.h"
 #include "RemixModule.h"
+#include "ScopedFd.h"
 #include "ReplayTask.h"
 #include "ThreadGroup.h"
 #include "core.h"
@@ -67,6 +69,179 @@ void ReplaySession::delete_range(ReplaySession::MemoryRanges& ranges,
   auto first = ranges.lower_bound(MemoryRange(start, start + 1));
   auto last = ranges.lower_bound(MemoryRange(end, end + 1));
   ranges.erase(first, last);
+}
+
+/**
+ * Find which address space each recorded extended jump patch is in. Address
+ * spaces are identified by the time of the event that created them (an exec,
+ * or a fork: a clone without CLONE_VM), and we follow the tasks through the
+ * trace's task events: a CLONE_VM child is in its parent's address space, a
+ * forked child gets a new one that starts with the parent's patches and
+ * mappings, an exec gives the task a new, empty one.
+ *
+ * We leave out the patches on pages that a mapping of an ELF file (a
+ * library) occupies at some other time in the address space's life:
+ * describing them as part of librrpreload for the whole lifetime would make
+ * the debugger attribute the library's code there to librrpreload (gdb), or
+ * lose the patches when the library is unloaded (LLDB).
+ */
+void ReplaySession::scan_patch_stubs() {
+  patch_stubs_by_vm->scanned = true;
+  double start = monotonic_now_sec();
+  TraceReader reader(trace_reader());
+  reader.rewind();
+
+  struct VmScan {
+    vector<PatchStub> stubs;
+    vector<KernelMapping> file_mappings;
+  };
+  map<FrameTime, VmScan> vms;
+  unordered_map<pid_t, FrameTime> vm_of_tid;
+  FrameTime task_time;
+  TraceTaskEvent task_event = reader.read_task_event(&task_time);
+  bool have_mapping;
+  TraceReader::MappedData mapping_data;
+  KernelMapping mapping;
+  auto next_mapping = [&]() {
+    mapping = reader.read_mapped_region(&mapping_data, &have_mapping,
+                                        TraceReader::DONT_VALIDATE,
+                                        TraceReader::ANY_TIME);
+  };
+  next_mapping();
+  // Only ELF files (libraries, executables) matter: debuggers attribute
+  // addresses to those, but e.g. not to ld.so.cache, which the dynamic
+  // linker maps temporarily and where the first extended jump patch page
+  // usually goes.
+  unordered_map<string, bool> is_elf_file;
+  auto is_elf = [&]() -> bool {
+    const string& path = mapping_data.source == TraceReader::SOURCE_FILE ?
+        mapping_data.file_name : mapping.fsname();
+    auto it = is_elf_file.find(path);
+    if (it != is_elf_file.end()) {
+      return it->second;
+    }
+    char magic[SELFMAG];
+    ScopedFd fd(path.c_str(), O_RDONLY);
+    // If we can't tell, assume it is.
+    bool result = !fd.is_open() ||
+        pread(fd, magic, SELFMAG, 0) != SELFMAG ||
+        !memcmp(magic, ELFMAG, SELFMAG);
+    is_elf_file[path] = result;
+    return result;
+  };
+  size_t num_frames = 0;
+  size_t num_mappings = 0;
+  vector<PatchStub> stubs;
+  while (!reader.at_end()) {
+    pid_t tid;
+    bool creates_stub;
+    FrameTime time = reader.read_frame_patch_stubs(&tid, &stubs, &creates_stub);
+    ++num_frames;
+    if (creates_stub && stubs.empty()) {
+      // The recording rr didn't describe its patches (an older rr, or an
+      // architecture we don't describe), so there's nothing to find.
+      LOG(debug) << "Patch at " << time << " isn't described; giving up after "
+                 << num_frames << " frames";
+      vms.clear();
+      break;
+    }
+    // A task event or mapping has the time of the frame of the event that
+    // caused it.
+    while (task_event.type() != TraceTaskEvent::NONE && task_time <= time) {
+      pid_t event_tid = task_event.tid();
+      switch (task_event.type()) {
+        case TraceTaskEvent::CLONE: {
+          auto parent = vm_of_tid.find(task_event.parent_tid());
+          FrameTime parent_vm = parent == vm_of_tid.end() ? 0 : parent->second;
+          if (task_event.clone_flags() & CLONE_VM) {
+            vm_of_tid[event_tid] = parent_vm;
+          } else {
+            vm_of_tid[event_tid] = task_time;
+            auto inherited = vms.find(parent_vm);
+            if (parent_vm && inherited != vms.end()) {
+              vms[task_time] = inherited->second;
+            }
+          }
+          break;
+        }
+        case TraceTaskEvent::EXEC:
+          vm_of_tid[event_tid] = task_time;
+          break;
+        case TraceTaskEvent::EXIT:
+          vm_of_tid.erase(event_tid);
+          break;
+        default:
+          break;
+      }
+      task_event = reader.read_task_event(&task_time);
+    }
+    auto vm = vm_of_tid.find(tid);
+    FrameTime vm_time = vm == vm_of_tid.end() ? 0 : vm->second;
+    while (have_mapping && mapping_data.time <= time) {
+      if (mapping_data.time == time && vm_time &&
+          !mapping.fsname().empty() && mapping.fsname()[0] == '/' &&
+          mapping.fsname().find(Session::rr_mapping_prefix()) ==
+              string::npos &&
+          is_elf()) {
+        vms[vm_time].file_mappings.push_back(mapping);
+        ++num_mappings;
+      }
+      next_mapping();
+    }
+    if (stubs.empty()) {
+      continue;
+    }
+    if (!vm_time) {
+      LOG(warn) << "Can't tell which address space the patch at " << time
+                << " is in";
+      continue;
+    }
+    for (PatchStub& stub : stubs) {
+      vms[vm_time].stubs.push_back(std::move(stub));
+    }
+  }
+
+  size_t num_stubs = 0;
+  size_t num_left_out = 0;
+  for (auto& kv : vms) {
+    vector<PatchStub>& result = patch_stubs_by_vm->stubs[kv.first];
+    for (PatchStub& stub : kv.second.stubs) {
+      MemoryRange page(floor_page_size(stub.start.cast<void>()),
+                       ceil_page_size((stub.start + stub.size).cast<void>()));
+      const KernelMapping* overlap = nullptr;
+      for (const KernelMapping& m : kv.second.file_mappings) {
+        if (m.intersects(page)) {
+          overlap = &m;
+          break;
+        }
+      }
+      if (overlap) {
+        LOG(debug) << "Not describing the extended jump patch at "
+                   << stub.start << ": " << *overlap << " was mapped there";
+        ++num_left_out;
+        continue;
+      }
+      result.push_back(std::move(stub));
+      ++num_stubs;
+    }
+  }
+  LOG(debug) << "Found " << num_stubs << " extended jump patches (and left out "
+             << num_left_out << ") in " << vms.size()
+             << " address spaces, reading " << num_frames << " frames and "
+             << num_mappings << " ELF file mappings in "
+             << (monotonic_now_sec() - start) << "s";
+}
+
+const vector<PatchStub>& ReplaySession::all_patch_stubs(const AddressSpace& vm) {
+  static const vector<PatchStub> none;
+  if (!vm.creation_frame_time()) {
+    return none;
+  }
+  if (!patch_stubs_by_vm->scanned) {
+    scan_patch_stubs();
+  }
+  auto it = patch_stubs_by_vm->stubs.find(vm.creation_frame_time());
+  return it == patch_stubs_by_vm->stubs.end() ? none : it->second;
 }
 
 const ReplaySession::MemoryRanges& ReplaySession::always_free_address_space(
@@ -234,7 +409,8 @@ ReplaySession::ReplaySession(const std::string& dir, const Flags& flags)
       trace_start_time(0),
       suppress_stdio_before_event_(0),
       always_free_address_space_fast(make_shared<MemoryRanges>()),
-      always_free_address_space_accurate(make_shared<MemoryRanges>()) {
+      always_free_address_space_accurate(make_shared<MemoryRanges>()),
+      patch_stubs_by_vm(make_shared<PatchStubsByAddressSpace>()) {
   if (trace_in.required_forward_compatibility_version() > FORWARD_COMPATIBILITY_VERSION) {
     CLEAN_FATAL()
       << "This rr build is too old to replay the trace (we support forward compatibility version "
@@ -376,7 +552,8 @@ ReplaySession::ReplaySession(const ReplaySession& other)
       trace_start_time(other.trace_start_time),
       suppress_stdio_before_event_(other.suppress_stdio_before_event_),
       always_free_address_space_fast(other.always_free_address_space_fast),
-      always_free_address_space_accurate(other.always_free_address_space_accurate) {}
+      always_free_address_space_accurate(other.always_free_address_space_accurate),
+      patch_stubs_by_vm(other.patch_stubs_by_vm) {}
 
 ReplaySession::~ReplaySession() {
   flush_remix_module_state();

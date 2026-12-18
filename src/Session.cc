@@ -20,6 +20,7 @@
 #include "RecordSession.h"
 #include "RecordTask.h"
 #include "RemixModule.h"
+#include "ReplaySession.h"
 #include "Task.h"
 #include "ThreadGroup.h"
 #include "core.h"
@@ -124,6 +125,9 @@ AddressSpace::shr_ptr Session::create_vm(Task* t, const std::string& exe,
                                          uint32_t exec_count) {
   assert_fully_initialized();
   AddressSpace::shr_ptr as(new AddressSpace(t, exe, exec_count));
+  if (is_replaying()) {
+    as->set_creation_frame_time(as_replay()->current_frame_time());
+  }
   as->insert_task(t);
   vm_map[as->uid()] = as.get();
   return as;
@@ -137,6 +141,9 @@ AddressSpace::shr_ptr Session::clone(Task* t, AddressSpace::shr_ptr vm) {
   if (this == vm->session()) {
     as = AddressSpace::shr_ptr(
         new AddressSpace(this, *vm, t->rec_tid, t->tuid().serial(), 0));
+    if (is_replaying()) {
+      as->set_creation_frame_time(as_replay()->current_frame_time());
+    }
   } else {
     as = AddressSpace::shr_ptr(new AddressSpace(this, *vm, vm->uid().tid(),
                                                 vm->uid().serial(),

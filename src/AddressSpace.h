@@ -860,6 +860,14 @@ public:
   void set_first_run_event(FrameTime event) { first_run_event_ = event; }
   FrameTime first_run_event() { return first_run_event_; }
 
+  /**
+   * During replay, the time of the trace frame whose event (an exec or a
+   * fork) created this address space, which identifies it in the trace.
+   * Zero otherwise.
+   */
+  FrameTime creation_frame_time() const { return creation_frame_time_; }
+  void set_creation_frame_time(FrameTime time) { creation_frame_time_ = time; }
+
   const std::vector<uint8_t>& saved_auxv() { return saved_auxv_; }
   void save_auxv(Task* t);
 
@@ -1346,6 +1354,8 @@ private:
    * 0 if no such event has occurred.
    */
   FrameTime first_run_event_;
+  // See creation_frame_time().
+  FrameTime creation_frame_time_;
 
   std::set<remote_ptr<uint16_t>> stap_semaphores;
 
