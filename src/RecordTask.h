@@ -926,6 +926,27 @@ public:
   // True when the current resume is from the exit stop of an aarch64 syscall
   // waiting to be restarted (at_aarch64_syscall_exit_before_restart()).
   bool resumed_at_aarch64_syscall_exit_before_restart;
+  // Set while the task performs, at the original syscall instruction of a
+  // patched syscall (see SyscallSiteMode in RecordSession.cc), a
+  // syscall that the syscallbuf left to the syscall instruction of the
+  // extended jump patch: where the syscall returns to in the patched code
+  // and the corresponding address in the extended jump patch. At the
+  // syscall's exit, rr moves the task back to the extended jump patch,
+  // since the patched code no longer has the instructions following the
+  // syscall instruction.
+  struct SyscallAtPatchSite {
+    remote_code_ptr site_return_ip;
+    remote_code_ptr stub_return_ip;
+    // The patched code region.
+    remote_ptr<uint8_t> patch_addr;
+    remote_code_ptr patch_end;
+    AddressSpaceUid vm_uid;
+    // At the syscall's entry, until RecordSession has moved the task to the
+    // patch site, or put the patch back.
+    bool move_pending = false;
+    bool repatch_pending = false;
+  };
+  std::unique_ptr<SyscallAtPatchSite> syscall_at_patch_site;
 
   // The pmc is programmed to interrupt at a value requested by the tracee, not
   // by rr.

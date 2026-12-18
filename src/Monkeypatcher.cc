@@ -598,6 +598,144 @@ remote_code_ptr Monkeypatcher::stub_ip_for_patched_code_ip(Task* t,
       (safe_suffix_start(ps) + (pp - syscall_addr)).as_int());
 }
 
+/**
+ * Like safe_for_syscall_patching (but only for the tasks of |t|'s address
+ * space: other processes have their own copy of the code), for putting back
+ * a patch that unpatch_for_syscall_at_site() took out, while |t| is in a
+ * syscall at the patch site. Tasks in a syscall they perform at the patch site don't
+ * count: rr moves them to the extended jump patch at the syscall's exit.
+ * Signal frames don't count either: sigreturn moves the task to the extended
+ * jump patch.
+ */
+static bool safe_to_repatch(remote_code_ptr start, remote_code_ptr end,
+                            RecordTask* t, bool wait_for_tasks_at_site) {
+  auto in_range = [&](remote_code_ptr ip) { return start <= ip && ip < end; };
+  for (Task* task : t->vm()->task_set()) {
+    RecordTask* rt = static_cast<RecordTask*>(task);
+    if (rt == t) {
+      continue;
+    }
+    bool at_site = rt->syscall_at_patch_site &&
+                   remote_code_ptr(rt->syscall_at_patch_site->patch_addr
+                                       .as_int()) == start;
+    if (at_site && wait_for_tasks_at_site) {
+      return false;
+    }
+    if (rt->is_stopped() && in_range(rt->ip()) &&
+        !(at_site && rt->ip() == rt->syscall_at_patch_site->site_return_ip)) {
+      return false;
+    }
+    for (auto& e : rt->pending_events) {
+      if (e.is_syscall_event() && in_range(e.Syscall().regs.ip()) &&
+          !at_site) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+Monkeypatcher::patched_syscall* Monkeypatcher::find_patch_for_stub_syscall(
+    Task* t, remote_code_ptr ip) {
+  remote_code_ptr syscall_ip = ip.decrement_by_syscall_insn_length(t->arch());
+  patched_syscall* ps = find_jump_stub(syscall_ip, true);
+  if (!ps || ps->trapping_instruction ||
+      stub_syscall_ip(*ps) != syscall_ip) {
+    return nullptr;
+  }
+  // The application may have unmapped our extended jump patch, or changed
+  // the patched code.
+  remote_ptr<void> addr = syscall_ip.to_data_ptr<void>();
+  if (!t->vm()->has_mapping(addr) || !(t->vm()->mapping_flags_of(addr) &
+                                       AddressSpace::Mapping::IS_PATCH_STUBS) ||
+      (!ps->temporarily_unpatched && !is_patch_present(t, *ps))) {
+    return nullptr;
+  }
+  return ps;
+}
+
+bool Monkeypatcher::is_patch_in_place(Task* t, remote_ptr<uint8_t> patch_addr) {
+  patched_syscall* ps = find_patch(patch_addr);
+  return ps && !ps->temporarily_unpatched && is_patch_present(t, *ps);
+}
+
+bool Monkeypatcher::unpatch_for_syscall_at_site(RecordTask* t,
+                                                patched_syscall& ps) {
+  if (ps.temporarily_unpatched) {
+    // Another task's syscall unpatched it and the patch isn't back yet.
+    return true;
+  }
+  if (ps.original_bytes.empty()) {
+    return false;
+  }
+  // Only replace the patch itself: if the application changed the bytes
+  // there, leave them alone.
+  vector<uint8_t> current(ps.patch_bytes.size());
+  if (t->read_bytes_fallible(ps.patch_addr, current.size(), current.data()) !=
+          (ssize_t)current.size() ||
+      current != ps.patch_bytes) {
+    return false;
+  }
+  bool ok = true;
+  write_and_record_bytes(t, ps.patch_addr, ps.original_bytes.size(),
+                         ps.original_bytes.data(), &ok);
+  if (!ok) {
+    return false;
+  }
+  ps.temporarily_unpatched = true;
+  LOG(debug) << "Temporarily unpatched syscall at "
+             << patch_site_syscall_ip(ps);
+  return true;
+}
+
+Monkeypatcher::patched_syscall* Monkeypatcher::find_unpatched_site(
+    Task* t, remote_code_ptr ip) {
+  remote_ptr<uint8_t> syscall_addr =
+      ip.decrement_by_syscall_insn_length(t->arch()).to_data_ptr<uint8_t>();
+  auto it = syscallbuf_stubs_by_patch_addr.upper_bound(syscall_addr);
+  if (it == syscallbuf_stubs_by_patch_addr.begin()) {
+    return nullptr;
+  }
+  --it;
+  patched_syscall& ps = syscall_stub_list[it->second];
+  if (!ps.temporarily_unpatched ||
+      ps.patch_addr + ps.syscall_offset != syscall_addr) {
+    return nullptr;
+  }
+  return &ps;
+}
+
+bool Monkeypatcher::repatch_site(RecordTask* t, patched_syscall& ps,
+                                 bool wait_for_tasks_at_site) {
+  DEBUG_ASSERT(ps.temporarily_unpatched);
+  remote_code_ptr start(ps.patch_addr.as_int());
+  remote_code_ptr end((ps.patch_addr + ps.patch_region_size).as_int());
+  if (!safe_to_repatch(start, end, t, wait_for_tasks_at_site)) {
+    LOG(debug) << "Not yet patching syscall at " << patch_site_syscall_ip(ps)
+               << " again: another task is in the patched code region";
+    return false;
+  }
+  bool ok = true;
+  write_and_record_bytes(t, ps.patch_addr, ps.patch_bytes.size(),
+                         ps.patch_bytes.data(), &ok);
+  if (!ok) {
+    return false;
+  }
+  ps.temporarily_unpatched = false;
+  LOG(debug) << "Patched syscall at " << patch_site_syscall_ip(ps)
+             << " again";
+  return true;
+}
+
+Monkeypatcher::patched_syscall* Monkeypatcher::find_patch(
+    remote_ptr<uint8_t> patch_addr) {
+  auto it = syscallbuf_stubs_by_patch_addr.find(patch_addr);
+  if (it == syscallbuf_stubs_by_patch_addr.end()) {
+    return nullptr;
+  }
+  return &syscall_stub_list[it->second];
+}
+
 remote_code_ptr Monkeypatcher::get_jump_stub_exit_breakpoint(remote_code_ptr ip,
                                                              RecordTask *t) {
   if (t->arch() != aarch64) {
@@ -768,6 +906,7 @@ static bool patch_syscall_with_hook_x86ish(Monkeypatcher& patcher,
   ps.stub_addr = extended_jump_start;
   ps.patch_region_size = patch_region_size;
   ps.syscall_offset = syscall_addr - jump_patch_start;
+  ps.trapping_instruction = fake_syscall_number != 0;
   char stub[STUB_PATCH_LENGTH];
   if (fake_syscall_number) {
     if (!build_x86_extended_jump_stub<FakeSyscallExtendedJumpPatch>(
@@ -798,7 +937,6 @@ static bool patch_syscall_with_hook_x86ish(Monkeypatcher& patcher,
     ps.safe_suffix =
         x86_safe_suffix_size<ExtendedJumpPatch>(instruction_length);
   }
-  add_patched_syscall(patcher, ps);
 
   intptr_t jump_offset = extended_jump_start - jump_patch_end;
   int32_t jump_offset32 = (int32_t)jump_offset;
@@ -823,6 +961,11 @@ static bool patch_syscall_with_hook_x86ish(Monkeypatcher& patcher,
     jump_patch[patch_region_size-1] = (int8_t)-patch_size;
   }
   JumpPatch::substitute(jump_patch.data(), jump_offset32);
+  ps.original_bytes.resize(jump_patch.size());
+  t->read_bytes_helper(jump_patch_start, ps.original_bytes.size(),
+                       ps.original_bytes.data());
+  ps.patch_bytes = jump_patch;
+  add_patched_syscall(patcher, ps);
   bool ok = true;
   write_and_record_bytes(t, jump_patch_start, jump_patch.size(), jump_patch.data(), &ok);
   if (!ok) {
@@ -912,7 +1055,6 @@ bool patch_syscall_with_hook_arch<ARM64Arch>(Monkeypatcher& patcher,
    * part of the safe suffix.
    */
   ps.safe_suffix = 2 * 4 + 8;
-  add_patched_syscall(patcher, ps);
 
   intptr_t jump_offset = extended_jump_start - svc_ip;
   ASSERT(t, jump_offset <= aarch64_b_max_offset && jump_offset >= aarch64_b_min_offset)
@@ -920,6 +1062,11 @@ bool patch_syscall_with_hook_arch<ARM64Arch>(Monkeypatcher& patcher,
 
   const uint32_t offset_imm26 = (jump_offset >> 2) & 0x03ffffff;
   const uint32_t b_inst = 0x14000000 | offset_imm26;
+  ps.original_bytes.resize(4);
+  t->read_bytes_helper(svc_ip, 4, ps.original_bytes.data());
+  ps.patch_bytes.resize(4);
+  memcpy(ps.patch_bytes.data(), &b_inst, 4);
+  add_patched_syscall(patcher, ps);
   bool ok = true;
   write_and_record_bytes(t, svc_ip, 4, &b_inst, &ok);
   if (!ok) {

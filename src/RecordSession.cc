@@ -397,6 +397,279 @@ static bool handle_ptrace_exit_event(RecordTask* t) {
   return true;
 }
 
+/**
+ * When the syscallbuf bails out, or rr aborts a buffered syscall
+ * (leave_syscallbuf()), the syscall is performed by the syscall instruction
+ * of the extended jump patch. Debuggers have no unwind info there, so a
+ * thread blocked in such a syscall can't be unwound. Instead, rr performs
+ * the syscall at the original syscall instruction in the patched code, which
+ * has the application's unwind info:
+ * - SYSCALL_SITE_UNPATCH: at the syscall's entry in the extended jump patch,
+ *   rr takes the task out of the syscall, puts back the instructions that
+ *   the patch replaced, and moves the task to the original syscall
+ *   instruction. When the task has entered the syscall there, rr puts the
+ *   patch back.
+ * - SYSCALL_SITE_UNPATCH_UNTIL_EXIT: the same, but rr puts the patch back at
+ *   the syscall's exit, when no other task is in the patched code region or
+ *   in a syscall there. Meanwhile, other tasks that get there perform a
+ *   traced syscall at the original syscall instruction.
+ * - SYSCALL_SITE_RELOCATE: at the syscall's entry in the extended jump
+ *   patch, rr moves the task to just after the original syscall
+ *   instruction, where the kernel returns to from the syscall. The code
+ *   doesn't change.
+ * At the syscall's exit, if the patch is in place, the patched code no
+ * longer has the instructions after the syscall instruction, so rr moves the
+ * task back to the corresponding address in the extended jump patch
+ * (return_from_syscall_at_patch_site()).
+ * The RR_SYSCALL_SITE environment variable selects "unpatch" (the default),
+ * "unpatch-until-exit", "relocate" or "off" (the syscall stays in the
+ * extended jump patch).
+ */
+enum SyscallSiteMode {
+  SYSCALL_SITE_OFF,
+  SYSCALL_SITE_UNPATCH,
+  SYSCALL_SITE_UNPATCH_UNTIL_EXIT,
+  SYSCALL_SITE_RELOCATE
+};
+
+static SyscallSiteMode syscall_site_mode() {
+  static SyscallSiteMode mode = [] {
+    const char* s = getenv("RR_SYSCALL_SITE");
+    if (!s || !strcmp(s, "unpatch")) {
+      return SYSCALL_SITE_UNPATCH;
+    }
+    if (!strcmp(s, "unpatch-until-exit")) {
+      return SYSCALL_SITE_UNPATCH_UNTIL_EXIT;
+    }
+    if (!strcmp(s, "relocate")) {
+      return SYSCALL_SITE_RELOCATE;
+    }
+    if (strcmp(s, "off")) {
+      FATAL() << "Unknown RR_SYSCALL_SITE " << s;
+    }
+    return SYSCALL_SITE_OFF;
+  }();
+  return mode;
+}
+
+static bool syscall_site_unpatches() {
+  return syscall_site_mode() == SYSCALL_SITE_UNPATCH ||
+         syscall_site_mode() == SYSCALL_SITE_UNPATCH_UNTIL_EXIT;
+}
+
+static bool may_run_syscall_at_patch_site(RecordTask* t, int syscallno,
+                                          SupportedArch syscall_arch) {
+  if (t->emulated_ptracer || syscall_arch != t->arch() ||
+      // rr's own calls (e.g. rrcall_detach_teleport, which detaches the
+      // task while rr prepares the syscall).
+      syscallno >= RR_CALL_BASE) {
+    return false;
+  }
+  // A new task would start at the patch site, without the instructions after
+  // the syscall instruction, and we couldn't move it before it runs.
+  // sigreturn doesn't return to its syscall instruction.
+  // Replay performs these syscalls (rep_process_syscall_arch) by running
+  // the syscall instruction before the task's ip, which the patch replaced
+  // (and they don't block).
+  return !is_clone_syscall(syscallno, syscall_arch) &&
+         !is_fork_syscall(syscallno, syscall_arch) &&
+         !is_vfork_syscall(syscallno, syscall_arch) &&
+         !is_clone3_syscall(syscallno, syscall_arch) &&
+         !is_sigreturn(syscallno, syscall_arch) &&
+         !is_madvise_syscall(syscallno, syscall_arch) &&
+         !is_arch_prctl_syscall(syscallno, syscall_arch) &&
+         !is_prctl_syscall(syscallno, syscall_arch) &&
+         !is_munmap_syscall(syscallno, syscall_arch) &&
+         !is_mprotect_syscall(syscallno, syscall_arch) &&
+         !is_pkey_mprotect_syscall(syscallno, syscall_arch) &&
+         !is_modify_ldt_syscall(syscallno, syscall_arch) &&
+         !is_set_thread_area_syscall(syscallno, syscall_arch);
+}
+
+static void note_syscall_at_patch_site(
+    RecordTask* t, const Monkeypatcher::patched_syscall& ps) {
+  auto site = make_unique<RecordTask::SyscallAtPatchSite>();
+  site->site_return_ip = Monkeypatcher::patch_site_syscall_ip(ps)
+                             .increment_by_syscall_insn_length(t->arch());
+  site->stub_return_ip = Monkeypatcher::stub_syscall_ip(ps)
+                             .increment_by_syscall_insn_length(t->arch());
+  site->patch_addr = ps.patch_addr;
+  site->patch_end =
+      remote_code_ptr((ps.patch_addr + ps.patch_region_size).as_int());
+  site->vm_uid = t->vm()->uid();
+  t->syscall_at_patch_site = std::move(site);
+}
+
+/**
+ * SYSCALL_SITE_RELOCATE (and restarted syscalls in SYSCALL_SITE_UNPATCH):
+ * |t| is at the entry of a syscall, before rec_prepare_syscall(). If it's at
+ * the syscall instruction of an extended jump patch, record that we move it
+ * to just after the original syscall instruction (replay does it there).
+ * finish_syscall_entry_at_patch_site() moves the task.
+ */
+static void move_syscall_to_patch_site(RecordTask* t) {
+  SyscallEvent& sys = t->ev().Syscall();
+  SyscallSiteMode mode = syscall_site_mode();
+  if (mode == SYSCALL_SITE_OFF ||
+      (syscall_site_unpatches() && !sys.is_restart) ||
+      !may_run_syscall_at_patch_site(t, sys.number, sys.arch()) ||
+      // rr vetoed the syscall (e.g. the process's seccomp filter returned an
+      // error): the kernel doesn't perform it.
+      t->regs().original_syscallno() < 0) {
+    return;
+  }
+  Monkeypatcher::patched_syscall* ps =
+      t->vm()->monkeypatcher().find_patch_for_stub_syscall(t, t->ip());
+  if (!ps || ps->temporarily_unpatched) {
+    return;
+  }
+  remote_code_ptr site_return_ip = Monkeypatcher::patch_site_syscall_ip(*ps)
+                                       .increment_by_syscall_insn_length(t->arch());
+  LOG(debug) << "Moving " << sys.syscall_name() << " from " << t->ip()
+             << " to the patch site " << site_return_ip;
+  // The entry event records these registers (for a restarted syscall,
+  // those of the interrupted syscall).
+  sys.regs.set_ip(site_return_ip);
+  // Replay doesn't execute the entry of a restarted syscall: the trace has
+  // it as restart_syscall, and replay just sets the registers of its entry
+  // event (rep_prepare_run_to_syscall). Until then, the registers replay has
+  // may not be ones the task can run from (the signal delivery events before
+  // it record the ip moved back over the syscall instruction once per
+  // signal). So mark this event with restart_syscall too, and replay
+  // doesn't execute it either.
+  Registers regs = sys.regs;
+  if (sys.is_restart) {
+    regs.set_original_syscallno(syscall_number_for_restart_syscall(t->arch()));
+  }
+  t->record_event(
+      Event::syscall_site(PatchSyscallEvent::SYSCALL_SITE_MOVE_IN_SYSCALL),
+      RecordTask::DONT_FLUSH_SYSCALLBUF, RecordTask::DONT_RESET_SYSCALLBUF,
+      &regs);
+  note_syscall_at_patch_site(t, *ps);
+  t->syscall_at_patch_site->move_pending = true;
+}
+
+/**
+ * |t| is at the entry of a syscall, after rec_prepare_syscall() (which may
+ * use AutoRemoteSyscalls: at a PTRACE_EVENT_SECCOMP stop, that gets back to
+ * the stop by running the syscall instruction before the task's ip again,
+ * so until now that must still be an actual syscall instruction), and
+ * before the syscall's entry event. If the task performs the syscall at a
+ * patch site, move it there (SYSCALL_SITE_RELOCATE), or put the patch back
+ * (SYSCALL_SITE_UNPATCH; the memory writes go with the entry event).
+ */
+static void finish_syscall_entry_at_patch_site(RecordTask* t) {
+  RecordTask::SyscallAtPatchSite* site = t->syscall_at_patch_site.get();
+  if (!site || t->is_exiting()) {
+    return;
+  }
+  if (site->move_pending) {
+    site->move_pending = false;
+    Registers r = t->regs();
+    r.set_ip(site->site_return_ip);
+    t->set_regs(r);
+  }
+  if (site->repatch_pending) {
+    site->repatch_pending = false;
+    Monkeypatcher& patcher = t->vm()->monkeypatcher();
+    Monkeypatcher::patched_syscall* ps = patcher.find_patch(site->patch_addr);
+    if (ps && ps->temporarily_unpatched) {
+      patcher.repatch_site(t, *ps);
+    }
+  }
+}
+
+/**
+ * SYSCALL_SITE_UNPATCH: |t| is at the entry of a syscall (not a restart). If
+ * it's at the syscall instruction of an extended jump patch, take it out of
+ * the syscall, put the original instructions back and move it to the
+ * original syscall instruction. Returns true if it did.
+ */
+static bool unpatch_to_run_syscall_at_site(RecordTask* t,
+                                           SupportedArch syscall_arch) {
+  int syscallno = t->regs().original_syscallno();
+  if (!syscall_site_unpatches() || syscallno < 0 ||
+      !may_run_syscall_at_patch_site(t, syscallno, syscall_arch)) {
+    return false;
+  }
+  Monkeypatcher& patcher = t->vm()->monkeypatcher();
+  Monkeypatcher::patched_syscall* ps =
+      patcher.find_patch_for_stub_syscall(t, t->ip());
+  if (!ps) {
+    return false;
+  }
+  // Our memory writes must be associated with the event below, not with a
+  // syscallbuf flush.
+  t->maybe_flush_syscallbuf();
+  if (!t->exit_syscall_and_prepare_restart(syscall_arch)) {
+    return false;
+  }
+  if (!patcher.unpatch_for_syscall_at_site(t, *ps)) {
+    // Undo exit_syscall_and_prepare_restart().
+    t->enter_syscall(syscall_arch);
+    return false;
+  }
+  LOG(debug) << "Moving " << syscall_name(syscallno, syscall_arch)
+             << " from " << t->ip() << " to the unpatched site "
+             << Monkeypatcher::patch_site_syscall_ip(*ps);
+  Registers r = t->regs();
+  r.set_ip(Monkeypatcher::patch_site_syscall_ip(*ps));
+  t->set_regs(r);
+  t->record_event(
+      Event::syscall_site(PatchSyscallEvent::SYSCALL_SITE_UNPATCH),
+      RecordTask::DONT_FLUSH_SYSCALLBUF, RecordTask::DONT_RESET_SYSCALLBUF);
+  return true;
+}
+
+/**
+ * |t| is at the exit of a syscall, after its exit event. If it performed the
+ * syscall at the original syscall instruction of a patched syscall (see
+ * SyscallSiteMode) and the patch is in place, the patched code no longer
+ * has the instructions after the syscall instruction: move |t| to the
+ * corresponding address in the extended jump patch. If the syscall may be
+ * restarted, do that even when the syscall instruction ends the patched code
+ * region: the kernel restarts the syscall by moving the task back to the
+ * syscall instruction.
+ */
+static void return_from_syscall_at_patch_site(RecordTask* t,
+                                              bool may_restart) {
+  unique_ptr<RecordTask::SyscallAtPatchSite> site =
+      std::move(t->syscall_at_patch_site);
+  if (!site || site->vm_uid != t->vm()->uid()) {
+    return;
+  }
+  Monkeypatcher& patcher = t->vm()->monkeypatcher();
+  bool repatched = false;
+  if (syscall_site_mode() == SYSCALL_SITE_UNPATCH_UNTIL_EXIT) {
+    Monkeypatcher::patched_syscall* ps = patcher.find_patch(site->patch_addr);
+    if (ps && ps->temporarily_unpatched) {
+      repatched = patcher.repatch_site(t, *ps, true);
+    }
+  }
+  bool move = t->ip() == site->site_return_ip &&
+              (may_restart || site->site_return_ip != site->patch_end) &&
+              patcher.is_patch_in_place(t, site->patch_addr);
+  // Otherwise, the original instructions are still there (or the application
+  // changed them, or the task isn't there): just continue.
+  if (move) {
+    LOG(debug) << "Moving task from " << t->ip() << " back to "
+               << site->stub_return_ip;
+    Registers r = t->regs();
+    r.set_ip(site->stub_return_ip);
+    t->set_regs(r);
+    if (may_restart && t->ev().type() == EV_SYSCALL_INTERRUPTION) {
+      // The restarted syscall's entry is recorded with these registers.
+      t->ev().Syscall().regs.set_ip(site->stub_return_ip);
+    }
+  }
+  if (move || repatched) {
+    // This event carries the memory writes of repatch_site().
+    t->record_event(
+        Event::syscall_site(PatchSyscallEvent::SYSCALL_SITE_RETURN_TO_STUB),
+        RecordTask::DONT_FLUSH_SYSCALLBUF, RecordTask::DONT_RESET_SYSCALLBUF);
+  }
+}
+
 static void note_entering_syscall(RecordTask* t) {
   ASSERT(t, EV_SYSCALL == t->ev().type());
   t->ev().Syscall().state = ENTERING_SYSCALL;
@@ -1320,8 +1593,11 @@ void RecordSession::syscall_state_changed(RecordTask* t,
       // rec_prepare_syscall is associated with the syscall event
       t->maybe_flush_syscallbuf();
 
+      move_syscall_to_patch_site(t);
+
       last_task_switchable = t->ev().Syscall().switchable =
           rec_prepare_syscall(t);
+      finish_syscall_entry_at_patch_site(t);
       t->record_event(t->ev(), RecordTask::DONT_FLUSH_SYSCALLBUF,
                       RecordTask::ALLOW_RESET_SYSCALLBUF,
                       &t->ev().Syscall().regs);
@@ -1535,6 +1811,8 @@ void RecordSession::syscall_state_changed(RecordTask* t,
         }
 
         t->canonicalize_regs(syscall_arch);
+
+        return_from_syscall_at_patch_site(t, may_restart);
 
         if (need_patch_retry) {
           LOG(debug) << "Retrying deferred syscall patching at " << orig_syscall_ip << " (current ip " << t->regs().ip() << ")";
@@ -2447,14 +2725,29 @@ bool RecordSession::process_syscall_entry(RecordTask* t, StepState* step_state,
   }
 
   // We just entered a syscall.
+  t->syscall_at_patch_site = nullptr;
   if (!maybe_restart_syscall(t)) {
     // Don't ever patch a sigreturn syscall. These can't go through the syscallbuf.
     bool should_retry = false;
+    Monkeypatcher::patched_syscall* unpatched_site = nullptr;
     if (!is_sigreturn(t->regs().original_syscallno(), t->arch())) {
-      bool patched =
-          t->vm()->monkeypatcher().try_patch_syscall(t, true, should_retry);
-      if (patched) {
-        t->record_event(Event::patch_syscall());
+      bool patched = false;
+      bool unpatched = false;
+      if (syscall_site_unpatches()) {
+        // Is this the original syscall instruction of a patch that we took
+        // out? Then don't patch it again, finish_syscall_entry_at_patch_site()
+        // puts the patch back.
+        unpatched_site =
+            t->vm()->monkeypatcher().find_unpatched_site(t, t->ip());
+      }
+      if (!unpatched_site) {
+        patched =
+            t->vm()->monkeypatcher().try_patch_syscall(t, true, should_retry);
+        if (patched) {
+          t->record_event(Event::patch_syscall());
+        } else if (t->is_stopped()) {
+          unpatched = unpatch_to_run_syscall_at_site(t, syscall_arch);
+        }
       }
       if (!t->is_stopped() || t->ptrace_event() == PTRACE_EVENT_EXIT) {
         // task exited while we were trying to patch it.
@@ -2468,10 +2761,23 @@ bool RecordSession::process_syscall_entry(RecordTask* t, StepState* step_state,
         // Syscall was patched. Continue execution.
         return true;
       }
+      if (unpatched) {
+        // The task performs the syscall at the original syscall instruction
+        // next. Don't let another task see the original instructions.
+        last_task_switchable = PREVENT_SWITCH;
+        return true;
+      }
     }
 
     t->push_event(SyscallEvent(t->regs().original_syscallno(), syscall_arch));
     t->ev().Syscall().should_retry_patch = should_retry;
+    if (unpatched_site &&
+        may_run_syscall_at_patch_site(t, t->regs().original_syscallno(),
+                                      syscall_arch)) {
+      note_syscall_at_patch_site(t, *unpatched_site);
+      t->syscall_at_patch_site->repatch_pending =
+          syscall_site_mode() == SYSCALL_SITE_UNPATCH;
+    }
   }
 
   check_initial_task_syscalls(t, step_result);

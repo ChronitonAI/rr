@@ -112,7 +112,8 @@ struct DeschedEvent {
 
 struct PatchSyscallEvent {
   PatchSyscallEvent() : patch_trapping_instruction(false),
-    patch_after_syscall(false), patch_vsyscall(false) {}
+    patch_after_syscall(false), patch_vsyscall(false),
+    syscall_site(SYSCALL_SITE_NONE) {}
   // If true, this patch is for a trapping instruction, not a real syscall
   bool patch_trapping_instruction;
   // If true, this patch event comes after a syscall (whereas usually they
@@ -121,6 +122,25 @@ struct PatchSyscallEvent {
   bool patch_after_syscall;
   // If true, this patch is for the caller of a vsyscall entry point
   bool patch_vsyscall;
+  // For a syscall that the syscallbuf left to the syscall instruction of an
+  // extended jump patch, and that rr performs at the original syscall
+  // instruction of the patched code instead (see
+  // SyscallSiteMode in RecordSession.cc):
+  enum SyscallSite {
+    SYSCALL_SITE_NONE,
+    // At the syscall's entry in the extended jump patch, the task was moved
+    // to just after the original syscall instruction, still in the syscall.
+    SYSCALL_SITE_MOVE_IN_SYSCALL,
+    // At the syscall's entry in the extended jump patch, the task was taken
+    // out of the syscall, the original instructions were put back (the
+    // event's data) and the task was moved to the original syscall
+    // instruction.
+    SYSCALL_SITE_UNPATCH,
+    // At the syscall's exit at the original syscall instruction, the task was
+    // moved back to the corresponding address in the extended jump patch.
+    SYSCALL_SITE_RETURN_TO_STUB,
+  };
+  SyscallSite syscall_site;
 };
 
 /**
@@ -404,6 +424,12 @@ struct Event {
     ev.PatchSyscall().patch_after_syscall = false;
     ev.PatchSyscall().patch_vsyscall = false;
     ev.PatchSyscall().patch_trapping_instruction = false;
+    ev.PatchSyscall().syscall_site = PatchSyscallEvent::SYSCALL_SITE_NONE;
+    return ev;
+  }
+  static Event syscall_site(PatchSyscallEvent::SyscallSite kind) {
+    auto ev = patch_syscall();
+    ev.PatchSyscall().syscall_site = kind;
     return ev;
   }
   static Event sched() {

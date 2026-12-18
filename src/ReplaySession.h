@@ -71,6 +71,9 @@ enum ReplayTraceStepType {
   /* Replay until we hit the ip recorded in the event, then patch the site. */
   TSTEP_PATCH_IP,
 
+  /* Replay a PatchSyscallEvent::syscall_site event. */
+  TSTEP_SYSCALL_SITE,
+
   /* Exit the task */
   TSTEP_EXIT_TASK,
 
@@ -465,6 +468,8 @@ private:
                                 bool before_syscall);
   Completion patch_ip(ReplayTask* t, const StepConstraints& constraints);
   void apply_patch_data(ReplayTask* t);
+  Completion replay_syscall_site_event(ReplayTask* t,
+                                       const StepConstraints& constraints);
   void check_approaching_ticks_target(ReplayTask* t,
                                       const StepConstraints& constraints,
                                       BreakStatus& break_status);

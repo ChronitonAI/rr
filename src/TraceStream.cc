@@ -457,7 +457,16 @@ void TraceWriter::write_frame(RecordTask* t, const Event& ev,
       event.setInstructionTrap(Void());
       break;
     case EV_PATCH_SYSCALL:
-      if (ev.PatchSyscall().patch_trapping_instruction) {
+      if (ev.PatchSyscall().syscall_site ==
+          PatchSyscallEvent::SYSCALL_SITE_MOVE_IN_SYSCALL) {
+        event.setSyscallSiteMoveInSyscall(Void());
+      } else if (ev.PatchSyscall().syscall_site ==
+                 PatchSyscallEvent::SYSCALL_SITE_UNPATCH) {
+        event.setSyscallSiteUnpatch(Void());
+      } else if (ev.PatchSyscall().syscall_site ==
+                 PatchSyscallEvent::SYSCALL_SITE_RETURN_TO_STUB) {
+        event.setSyscallSiteReturnToStub(Void());
+      } else if (ev.PatchSyscall().patch_trapping_instruction) {
         event.setPatchTrappingInstruction(Void());
       } else if (ev.PatchSyscall().patch_vsyscall) {
         event.setPatchVsyscall(Void());
@@ -650,6 +659,17 @@ TraceFrame TraceReader::read_frame(FrameTime skip_before) {
     case trace::Frame::Event::PATCH_AFTER_SYSCALL:
       ret.ev = Event::patch_syscall();
       ret.ev.PatchSyscall().patch_after_syscall = true;
+      break;
+    case trace::Frame::Event::SYSCALL_SITE_MOVE_IN_SYSCALL:
+      ret.ev = Event::syscall_site(
+          PatchSyscallEvent::SYSCALL_SITE_MOVE_IN_SYSCALL);
+      break;
+    case trace::Frame::Event::SYSCALL_SITE_UNPATCH:
+      ret.ev = Event::syscall_site(PatchSyscallEvent::SYSCALL_SITE_UNPATCH);
+      break;
+    case trace::Frame::Event::SYSCALL_SITE_RETURN_TO_STUB:
+      ret.ev = Event::syscall_site(
+          PatchSyscallEvent::SYSCALL_SITE_RETURN_TO_STUB);
       break;
     case trace::Frame::Event::SYSCALLBUF_ABORT_COMMIT:
       ret.ev = Event::syscallbuf_abort_commit();

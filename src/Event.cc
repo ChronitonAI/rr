@@ -169,6 +169,21 @@ string Event::str() const {
     case EV_SYSCALL_INTERRUPTION:
       ss << ": " << syscall_name(Syscall().number, Syscall().regs.arch());
       break;
+    case EV_PATCH_SYSCALL:
+      switch (PatchSyscall().syscall_site) {
+        case PatchSyscallEvent::SYSCALL_SITE_MOVE_IN_SYSCALL:
+          ss << ": syscall site, move in syscall";
+          break;
+        case PatchSyscallEvent::SYSCALL_SITE_UNPATCH:
+          ss << ": syscall site, unpatch";
+          break;
+        case PatchSyscallEvent::SYSCALL_SITE_RETURN_TO_STUB:
+          ss << ": syscall site, return to stub";
+          break;
+        default:
+          break;
+      }
+      break;
     default:
       // No auxiliary information.
       break;

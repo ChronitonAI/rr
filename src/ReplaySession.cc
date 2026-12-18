@@ -2047,6 +2047,66 @@ Completion ReplaySession::patch_next_syscall(
 }
 
 /**
+ * See PatchSyscallEvent::SyscallSite and
+ * SyscallSiteMode in RecordSession.cc.
+ */
+Completion ReplaySession::replay_syscall_site_event(
+    ReplayTask* t, const StepConstraints& constraints) {
+  auto kind = current_trace_frame().event().PatchSyscall().syscall_site;
+  if (kind == PatchSyscallEvent::SYSCALL_SITE_RETURN_TO_STUB ||
+      (kind == PatchSyscallEvent::SYSCALL_SITE_MOVE_IN_SYSCALL &&
+       is_restart_syscall_syscall(trace_frame.regs().original_syscallno(),
+                                  t->arch()))) {
+    // At the exit of the syscall the task performed at the original syscall
+    // instruction: move it back to the extended jump patch. Or before the
+    // entry of a restarted syscall, which replay doesn't execute
+    // (rep_prepare_run_to_syscall): move it to the patch site.
+    will_change_state_without_execution(t);
+    apply_patch_data(t);
+    t->set_regs(trace_frame.regs());
+    return COMPLETE;
+  }
+
+  // Run to the entry of the syscall in the extended jump patch.
+  if (t->remix_execution_enabled()) {
+    int stop_reason = t->vm()->remix_module()->execute_to_syscall(
+        t, remix_exec_mode(constraints));
+    if (stop_reason != STOPPED_NORMALLY) {
+      return INCOMPLETE;
+    }
+    t->set_regs(trace_frame.regs());
+    apply_patch_data(t);
+    return COMPLETE;
+  }
+  if (cont_syscall_boundary(t, constraints) == INCOMPLETE) {
+    return INCOMPLETE;
+  }
+  t->canonicalize_regs(t->arch());
+  if (kind == PatchSyscallEvent::SYSCALL_SITE_MOVE_IN_SYSCALL) {
+    t->finish_emulated_syscall();
+  } else {
+    t->exit_syscall_and_prepare_restart(t->arch());
+  }
+  if (kind == PatchSyscallEvent::SYSCALL_SITE_UNPATCH) {
+    // Only the ip changed.
+    Registers r = t->regs();
+    r.set_ip(trace_frame.regs().ip());
+    t->set_regs(r);
+    t->validate_regs();
+  } else {
+    // The task stays in the syscall, whose entry event follows with these
+    // registers.
+    ASSERT(t, t->regs().original_syscallno() ==
+                  trace_frame.regs().original_syscallno())
+        << "Expected to be in syscall "
+        << syscall_name(trace_frame.regs().original_syscallno(), t->arch());
+    t->set_regs(trace_frame.regs());
+  }
+  apply_patch_data(t);
+  return COMPLETE;
+}
+
+/**
  * Return true if replaying |ev| by running |step| should result in
  * the target task having the same ticks value as it did during
  * recording.
@@ -2141,6 +2201,8 @@ Completion ReplaySession::try_one_trace_step(
       return patch_next_syscall(t, constraints, true);
     case TSTEP_PATCH_AFTER_SYSCALL:
       return patch_next_syscall(t, constraints, false);
+    case TSTEP_SYSCALL_SITE:
+      return replay_syscall_site_event(t, constraints);
     case TSTEP_EXIT_TASK:
       return exit_task(t);
     default:
@@ -2311,7 +2373,10 @@ ReplayTask* ReplaySession::setup_replay_one_trace_frame(ReplayTask* t) {
       current_step.action = TSTEP_RETIRE;
       break;
     case EV_PATCH_SYSCALL:
-      if (ev.PatchSyscall().patch_after_syscall) {
+      if (ev.PatchSyscall().syscall_site !=
+          PatchSyscallEvent::SYSCALL_SITE_NONE) {
+        current_step.action = TSTEP_SYSCALL_SITE;
+      } else if (ev.PatchSyscall().patch_after_syscall) {
         current_step.action = TSTEP_PATCH_AFTER_SYSCALL;
       } else if (ev.PatchSyscall().patch_trapping_instruction ||
                  ev.PatchSyscall().patch_vsyscall) {

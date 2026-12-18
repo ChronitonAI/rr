@@ -170,6 +170,15 @@ public:
     // Instructions at the end of the extended jump patch that no longer use
     // the syscallbuf stack. Signals can be delivered there.
     uint16_t safe_suffix = 0;
+    // The bytes at |patch_addr| that the patch replaced, and the patch's
+    // bytes there.
+    std::vector<uint8_t> original_bytes;
+    std::vector<uint8_t> patch_bytes;
+    // True while the original bytes are back in place (see
+    // unpatch_for_syscall_at_site).
+    bool temporarily_unpatched = false;
+    // True if this patches a trapping instruction (RDTSC), not a syscall.
+    bool trapping_instruction = false;
   };
 
   /**
@@ -198,6 +207,61 @@ public:
    * null.
    */
   remote_code_ptr stub_ip_for_patched_code_ip(Task* t, remote_code_ptr ip);
+
+  /**
+   * If |ip| is just after the syscall instruction at the start of the safe
+   * suffix of an extended jump patch (i.e. |t| is at the entry or exit of the
+   * syscall the syscallbuf left to the extended jump patch), and the patch is
+   * still in place (or temporarily_unpatched), return that patch. Otherwise
+   * null.
+   */
+  patched_syscall* find_patch_for_stub_syscall(Task* t, remote_code_ptr ip);
+
+  /**
+   * The address of the original syscall instruction in the patched code
+   * region of |ps|, and of the syscall instruction of its extended jump
+   * patch.
+   */
+  static remote_code_ptr patch_site_syscall_ip(const patched_syscall& ps) {
+    return remote_code_ptr((ps.patch_addr + ps.syscall_offset).as_int());
+  }
+  static remote_code_ptr stub_syscall_ip(const patched_syscall& ps) {
+    return remote_code_ptr(
+        (ps.stub_addr + ps.size - ps.safe_suffix).as_int());
+  }
+
+  /**
+   * Put the instructions that |ps|'s patch replaced back in place (recording
+   * the write), so that |t| can perform a syscall at the original syscall
+   * instruction. Returns false if that fails.
+   */
+  bool unpatch_for_syscall_at_site(RecordTask* t, patched_syscall& ps);
+
+  /**
+   * If |ip| is just after the original syscall instruction of a patch that
+   * unpatch_for_syscall_at_site() took out, return that patch.
+   */
+  patched_syscall* find_unpatched_site(Task* t, remote_code_ptr ip);
+
+  /**
+   * Put the patch that unpatch_for_syscall_at_site() took out back
+   * (recording the write), unless another task is in the patched code
+   * region (other than in a syscall at the patch site, unless
+   * |wait_for_tasks_at_site|). Returns true if it did.
+   */
+  bool repatch_site(RecordTask* t, patched_syscall& ps,
+                    bool wait_for_tasks_at_site = false);
+
+  /**
+   * The patch of the patched code region at |patch_addr|, if any.
+   */
+  patched_syscall* find_patch(remote_ptr<uint8_t> patch_addr);
+
+  /**
+   * Returns true if the patch of the patched code region at |patch_addr| is
+   * in place.
+   */
+  bool is_patch_in_place(Task* t, remote_ptr<uint8_t> patch_addr);
 
   // Return the breakpoint instruction (i.e. the last branch back to caller)
   // if we are on the exit path in the jump stub

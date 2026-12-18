@@ -408,5 +408,17 @@ struct Frame {
     patchAfterSyscall @26: Void;
     patchVsyscall @27: Void;
     patchTrappingInstruction @31: Void;
+    # A syscall that the syscallbuf left to the syscall instruction of an
+    # extended jump patch, and that rr performs at the original syscall
+    # instruction of the patched code instead. At its entry, the task moved
+    # to just after the original syscall instruction (still in the
+    # syscall)...
+    syscallSiteMoveInSyscall @33 :Void;
+    # ...or was taken out of the syscall and moved to the original syscall
+    # instruction, after rr put the original instructions back (the event's
+    # memory writes).
+    syscallSiteUnpatch @34 :Void;
+    # At its exit, the task moved back to the extended jump patch.
+    syscallSiteReturnToStub @35 :Void;
   }
 }
