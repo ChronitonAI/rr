@@ -110,9 +110,59 @@ struct DeschedEvent {
   remote_ptr<const struct syscallbuf_record> rec;
 };
 
+/**
+ * A range of an extended jump patch whose instructions do what instructions
+ * of the patched code region did before it was patched, with the same
+ * register and stack state. The address |offset + i| of the patch corresponds
+ * to |patched_code_addr + i|, unless |same_addr| is set: then every address
+ * of the range corresponds to |patched_code_addr| (instructions with no
+ * counterpart that don't change any state the patched code can see, like the
+ * jump back to the end of the patched code region).
+ */
+struct PatchStubPcRange {
+  uint32_t offset = 0;
+  uint32_t length = 0;
+  remote_ptr<uint8_t> patched_code_addr;
+  bool same_addr = false;
+};
+
+/**
+ * An extended jump patch created by a patch event, as a debugger should see
+ * it during replay: while a thread is in one of its |pc_ranges|, the debugger
+ * is shown the corresponding pc in the patched code region (whose CFI
+ * describes the thread's state there), and reads of the patched code region
+ * show |original_code|.
+ */
+struct PatchStub {
+  remote_ptr<uint8_t> start;
+  uint32_t size = 0;
+  // The start and the end of the patched code region.
+  remote_ptr<uint8_t> patch_addr;
+  remote_ptr<uint8_t> return_addr;
+  std::vector<PatchStubPcRange> pc_ranges;
+  // The patched code region's bytes before it was patched.
+  std::vector<uint8_t> original_code;
+
+  /**
+   * If |ip| is in one of the pc ranges, return the corresponding address in
+   * the patched code region, and set |*same_addr| to that range's
+   * |same_addr|. Otherwise return null.
+   */
+  remote_code_ptr patched_code_ip(remote_code_ptr ip,
+                                  bool* same_addr = nullptr) const;
+  /**
+   * If |addr| corresponds to an address of a pc range that isn't
+   * |same_addr|, return that address. Otherwise return null.
+   */
+  remote_code_ptr stub_ip(remote_code_ptr addr) const;
+};
+
 struct PatchSyscallEvent {
   PatchSyscallEvent() : patch_trapping_instruction(false),
     patch_after_syscall(false), patch_vsyscall(false) {}
+  // The extended jump patch the patch created, if any (and if the recording
+  // rr described it).
+  std::vector<PatchStub> stubs;
   // If true, this patch is for a trapping instruction, not a real syscall
   bool patch_trapping_instruction;
   // If true, this patch event comes after a syscall (whereas usually they
@@ -299,6 +349,8 @@ static const syscall_interruption_t interrupted;
 struct Event {
   Event() : event_type(EV_UNASSIGNED) {}
   Event(const DeschedEvent& ev) : event_type(EV_DESCHED), desched(ev) {}
+  Event(const PatchSyscallEvent& ev)
+      : event_type(EV_PATCH_SYSCALL), patch(ev) {}
   Event(EventType type, const SignalEvent& ev) : event_type(type), signal(ev) {}
   Event(const SyscallbufFlushEvent& ev)
       : event_type(EV_SYSCALLBUF_FLUSH), syscallbuf_flush(ev) {}
@@ -399,13 +451,7 @@ struct Event {
   static Event noop() { return Event(EV_NOOP); }
   static Event trace_termination() { return Event(EV_TRACE_TERMINATION); }
   static Event instruction_trap() { return Event(EV_INSTRUCTION_TRAP); }
-  static Event patch_syscall() {
-    auto ev = Event(EV_PATCH_SYSCALL);
-    ev.PatchSyscall().patch_after_syscall = false;
-    ev.PatchSyscall().patch_vsyscall = false;
-    ev.PatchSyscall().patch_trapping_instruction = false;
-    return ev;
-  }
+  static Event patch_syscall() { return Event(PatchSyscallEvent()); }
   static Event sched() {
     auto ev = Event(EV_SCHED);
     ev.Sched().in_syscallbuf_syscall_hook = remote_code_ptr();

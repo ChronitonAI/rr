@@ -9,6 +9,7 @@
 
 #include "preload/preload_interface.h"
 
+#include "Event.h"
 #include "remote_code_ptr.h"
 #include "remote_ptr.h"
 
@@ -205,6 +206,17 @@ public:
                                                 RecordTask* t);
 
   /**
+   * Move the description of the extended jump patch that the last successful
+   * patch created, if any, into |ev|, which records that patch.
+   */
+  void take_new_stubs(PatchSyscallEvent& ev) {
+    ev.stubs = std::move(new_stubs);
+    new_stubs.clear();
+  }
+  // Set by the last successful patch, until take_new_stubs().
+  std::vector<PatchStub> new_stubs;
+
+  /**
    * All syscall patches, and indexes into this vector by the start of their
    * extended jump patch and by the start of their patched code region.
    */
@@ -247,6 +259,14 @@ private:
 
   std::map<remote_ptr<uint8_t>, std::vector<uint8_t>> saved_dl_runtime_resolve_code;
 };
+
+/**
+ * Returns true if the code at |patch_addr| (with breakpoints rr inserted
+ * replaced by the original bytes) is still the jump to the extended jump
+ * patch at |stub_addr|.
+ */
+bool is_jump_to_extended_jump_patch(Task* t, remote_ptr<uint8_t> patch_addr,
+                                    remote_ptr<uint8_t> stub_addr);
 
 } // namespace rr
 

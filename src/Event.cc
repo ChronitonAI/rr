@@ -69,6 +69,41 @@ Event::~Event() {
   }
 }
 
+remote_code_ptr PatchStub::patched_code_ip(remote_code_ptr ip,
+                                           bool* same_addr) const {
+  remote_ptr<uint8_t> p = ip.to_data_ptr<uint8_t>();
+  if (p < start || p >= start + size) {
+    return nullptr;
+  }
+  uintptr_t offset = p - start;
+  for (const auto& r : pc_ranges) {
+    if (offset < r.offset || offset >= uintptr_t(r.offset) + r.length) {
+      continue;
+    }
+    if (same_addr) {
+      *same_addr = r.same_addr;
+    }
+    remote_ptr<uint8_t> ret = r.patched_code_addr;
+    if (!r.same_addr) {
+      ret += offset - r.offset;
+    }
+    return remote_code_ptr(ret.as_int());
+  }
+  return nullptr;
+}
+
+remote_code_ptr PatchStub::stub_ip(remote_code_ptr addr) const {
+  remote_ptr<uint8_t> p = addr.to_data_ptr<uint8_t>();
+  for (const auto& r : pc_ranges) {
+    if (!r.same_addr && r.patched_code_addr <= p &&
+        p < r.patched_code_addr + r.length) {
+      return remote_code_ptr((start + r.offset + (p - r.patched_code_addr))
+                                 .as_int());
+    }
+  }
+  return nullptr;
+}
+
 Event& Event::operator=(const Event& o) {
   if (this == &o) {
     return *this;

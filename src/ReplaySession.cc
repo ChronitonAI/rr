@@ -2015,6 +2015,14 @@ void ReplaySession::apply_patch_data(ReplayTask* t) {
         AddressSpace::Mapping::IS_PATCH_STUBS;
   }
 
+  // Before the data records write the jump to the patch, so breakpoints
+  // there aren't reinserted into the jump.
+  if (trace_frame.event().type() == EV_PATCH_SYSCALL) {
+    for (const PatchStub& stub : trace_frame.event().PatchSyscall().stubs) {
+      t->vm()->add_patch_stub(stub);
+    }
+  }
+
   // Now replay all data records.
   t->apply_all_data_records_from_trace();
 }

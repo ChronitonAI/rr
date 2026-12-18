@@ -546,38 +546,51 @@ remote_code_ptr Monkeypatcher::patched_code_ip_for_stub_ip(Task* t,
   return remote_code_ptr((syscall_addr + offset).as_int());
 }
 
+bool is_jump_to_extended_jump_patch(Task* t, remote_ptr<uint8_t> patch_addr,
+                                    remote_ptr<uint8_t> stub_addr) {
+  if (t->arch() == aarch64) {
+    uint32_t inst;
+    if (t->read_bytes_fallible(patch_addr, sizeof(inst), &inst) !=
+        sizeof(inst)) {
+      return false;
+    }
+    t->vm()->replace_breakpoints_with_original_values(
+        reinterpret_cast<uint8_t*>(&inst), sizeof(inst), patch_addr);
+    if ((inst & 0xfc000000) != 0x14000000) {
+      return false;
+    }
+    // Sign-extend the 26-bit immediate, in units of 4 bytes.
+    int64_t offset = (int64_t)((int32_t)(inst << 6) >> 6) * 4;
+    return patch_addr + offset == stub_addr;
+  }
+  // Both X86SysenterVsyscallSyscallHook and X64JumpMonkeypatch are a
+  // 'jmp rel32'.
+  uint32_t relative_addr;
+  uint8_t bytes[X64JumpMonkeypatch::size];
+  if (t->read_bytes_fallible(patch_addr, sizeof(bytes), bytes) !=
+      sizeof(bytes)) {
+    return false;
+  }
+  t->vm()->replace_breakpoints_with_original_values(bytes, sizeof(bytes),
+                                                    patch_addr);
+  if (!X64JumpMonkeypatch::match(bytes, &relative_addr)) {
+    return false;
+  }
+  uint64_t target =
+      patch_addr.as_int() + sizeof(bytes) + (int64_t)(int32_t)relative_addr;
+  if (t->arch() == x86) {
+    target = (uint32_t)target;
+  }
+  return target == stub_addr.as_int();
+}
+
 /**
  * Returns true if the patched code region of |ps| still starts with the jump
  * to its extended jump patch.
  */
 static bool is_patch_present(Task* t,
                              const Monkeypatcher::patched_syscall& ps) {
-  if (t->arch() == aarch64) {
-    uint32_t inst;
-    if (t->read_bytes_fallible(ps.patch_addr, sizeof(inst), &inst) !=
-            sizeof(inst) ||
-        (inst & 0xfc000000) != 0x14000000) {
-      return false;
-    }
-    // Sign-extend the 26-bit immediate, in units of 4 bytes.
-    int64_t offset = (int64_t)((int32_t)(inst << 6) >> 6) * 4;
-    return ps.patch_addr + offset == ps.stub_addr;
-  }
-  // Both X86SysenterVsyscallSyscallHook and X64JumpMonkeypatch are a
-  // 'jmp rel32'.
-  uint32_t relative_addr;
-  uint8_t bytes[X64JumpMonkeypatch::size];
-  if (t->read_bytes_fallible(ps.patch_addr, sizeof(bytes), bytes) !=
-          sizeof(bytes) ||
-      !X64JumpMonkeypatch::match(bytes, &relative_addr)) {
-    return false;
-  }
-  uint64_t target =
-      ps.patch_addr.as_int() + sizeof(bytes) + (int64_t)(int32_t)relative_addr;
-  if (t->arch() == x86) {
-    target = (uint32_t)target;
-  }
-  return target == ps.stub_addr.as_int();
+  return is_jump_to_extended_jump_patch(t, ps.patch_addr, ps.stub_addr);
 }
 
 remote_code_ptr Monkeypatcher::stub_ip_for_patched_code_ip(Task* t,
@@ -696,12 +709,59 @@ static bool build_x86_extended_jump_stub(
   return true;
 }
 
-static void add_patched_syscall(Monkeypatcher& patcher,
+/**
+ * Describe the extended jump patch of |ps| for debuggers (see PatchStub): the
+ * pc ranges are those where patched_code_ip_for_stub_ip finds a patched code
+ * address (signal frames show the same addresses to the application), and
+ * the original code is read from the patched code region, which must not be
+ * patched yet.
+ */
+static PatchStub describe_patch_stub(RecordTask* t,
+                                     const Monkeypatcher::patched_syscall& ps) {
+  PatchStub stub;
+  stub.start = ps.stub_addr;
+  stub.size = ps.size;
+  stub.patch_addr = ps.patch_addr;
+  stub.return_addr = ps.patch_addr + ps.patch_region_size;
+  remote_ptr<uint8_t> syscall_addr = ps.patch_addr + ps.syscall_offset;
+  if (ps.safe_prefix) {
+    // Nothing has happened yet: the syscall instruction.
+    stub.pc_ranges.push_back({ 0, ps.safe_prefix, syscall_addr, true });
+  }
+  // The safe suffix: the syscall (or trapping) instruction and copies of the
+  // instructions following it in the patched code region, then the jump back
+  // to the end of the patched code region (with padding and data).
+  uint32_t suffix = ps.size - ps.safe_suffix;
+  uint32_t copied_size = ps.patch_region_size - ps.syscall_offset;
+  stub.pc_ranges.push_back({ suffix, copied_size, syscall_addr, false });
+  stub.pc_ranges.push_back({ suffix + copied_size,
+                             uint32_t(ps.safe_suffix - copied_size),
+                             stub.return_addr, true });
+  stub.original_code.resize(ps.patch_region_size);
+  t->read_bytes_helper(ps.patch_addr, stub.original_code.size(),
+                       stub.original_code.data());
+  t->vm()->replace_breakpoints_with_original_values(
+      stub.original_code.data(), stub.original_code.size(), ps.patch_addr);
+  return stub;
+}
+
+static void add_patched_syscall(Monkeypatcher& patcher, RecordTask* t,
                                 const Monkeypatcher::patched_syscall& ps) {
   size_t index = patcher.syscall_stub_list.size();
   patcher.syscall_stub_list.push_back(ps);
   patcher.syscallbuf_stubs_by_extended_patch[ps.stub_addr] = index;
   patcher.syscallbuf_stubs_by_patch_addr[ps.patch_addr] = index;
+
+  PatchStub stub = describe_patch_stub(t, ps);
+#ifdef DEBUG
+  // Debuggers must see the same patched code addresses as signal handlers.
+  for (uint32_t i = 0; i < ps.size; ++i) {
+    remote_code_ptr ip((ps.stub_addr + i).as_int());
+    DEBUG_ASSERT(stub.patched_code_ip(ip) ==
+                 patcher.patched_code_ip_for_stub_ip(t, ip));
+  }
+#endif
+  patcher.new_stubs.push_back(std::move(stub));
 }
 
 /**
@@ -798,7 +858,7 @@ static bool patch_syscall_with_hook_x86ish(Monkeypatcher& patcher,
     ps.safe_suffix =
         x86_safe_suffix_size<ExtendedJumpPatch>(instruction_length);
   }
-  add_patched_syscall(patcher, ps);
+  add_patched_syscall(patcher, t, ps);
 
   intptr_t jump_offset = extended_jump_start - jump_patch_end;
   int32_t jump_offset32 = (int32_t)jump_offset;
@@ -912,7 +972,7 @@ bool patch_syscall_with_hook_arch<ARM64Arch>(Monkeypatcher& patcher,
    * part of the safe suffix.
    */
   ps.safe_suffix = 2 * 4 + 8;
-  add_patched_syscall(patcher, ps);
+  add_patched_syscall(patcher, t, ps);
 
   intptr_t jump_offset = extended_jump_start - svc_ip;
   ASSERT(t, jump_offset <= aarch64_b_max_offset && jump_offset >= aarch64_b_min_offset)
@@ -929,13 +989,30 @@ bool patch_syscall_with_hook_arch<ARM64Arch>(Monkeypatcher& patcher,
 }
 
 
+static bool patch_syscall_with_hook_inner(Monkeypatcher& patcher,
+                                          RecordTask* t,
+                                          const syscall_patch_hook& hook,
+                                          remote_code_ptr ip_of_instruction,
+                                          size_t instruction_length,
+                                          uint32_t fake_syscall_number) {
+  RR_ARCH_FUNCTION(patch_syscall_with_hook_arch, t->arch(), patcher, t, hook,
+                   ip_of_instruction, instruction_length, fake_syscall_number);
+}
+
 static bool patch_syscall_with_hook(Monkeypatcher& patcher, RecordTask* t,
                                     const syscall_patch_hook& hook,
                                     remote_code_ptr ip_of_instruction,
                                     size_t instruction_length,
                                     uint32_t fake_syscall_number) {
-  RR_ARCH_FUNCTION(patch_syscall_with_hook_arch, t->arch(), patcher, t, hook,
-                   ip_of_instruction, instruction_length, fake_syscall_number);
+  // Only describe the stub of a patch that succeeds.
+  patcher.new_stubs.clear();
+  bool ok = patch_syscall_with_hook_inner(patcher, t, hook, ip_of_instruction,
+                                          instruction_length,
+                                          fake_syscall_number);
+  if (!ok) {
+    patcher.new_stubs.clear();
+  }
+  return ok;
 }
 
 template <typename Arch>

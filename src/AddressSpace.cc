@@ -918,6 +918,128 @@ template <typename Arch> void AddressSpace::at_preload_init_arch(Task* t) {
   }
 }
 
+void AddressSpace::add_patch_stub(const PatchStub& stub) {
+  patch_stubs_[stub.start] = stub;
+  patch_stubs_by_patch_addr_[stub.patch_addr] = stub.start;
+}
+
+const PatchStub* AddressSpace::live_patch_stub(Task* t,
+                                               const PatchStub& stub) {
+  // The application may have unmapped the patch, or the patched code.
+  if (!has_mapping(stub.start) ||
+      !(mapping_flags_of(stub.start) & Mapping::IS_PATCH_STUBS) ||
+      !is_jump_to_extended_jump_patch(t, stub.patch_addr, stub.start)) {
+    return nullptr;
+  }
+  return &stub;
+}
+
+const PatchStub* AddressSpace::patch_stub_containing(Task* t,
+                                                    remote_code_ptr ip) {
+  remote_ptr<uint8_t> p = ip.to_data_ptr<uint8_t>();
+  auto it = patch_stubs_.upper_bound(p);
+  if (it == patch_stubs_.begin()) {
+    return nullptr;
+  }
+  --it;
+  const PatchStub& stub = it->second;
+  if (p >= stub.start + stub.size) {
+    return nullptr;
+  }
+  return live_patch_stub(t, stub);
+}
+
+const PatchStub* AddressSpace::patch_stub_jumped_to_from(Task* t,
+                                                        remote_code_ptr ip) {
+  auto it = patch_stubs_by_patch_addr_.find(ip.to_data_ptr<uint8_t>());
+  if (it == patch_stubs_by_patch_addr_.end()) {
+    return nullptr;
+  }
+  return live_patch_stub(t, patch_stubs_.at(it->second));
+}
+
+remote_code_ptr AddressSpace::patched_code_ip_for_stub_ip(Task* t,
+                                                          remote_code_ptr ip,
+                                                          bool* same_addr) {
+  remote_ptr<uint8_t> p = ip.to_data_ptr<uint8_t>();
+  auto it = patch_stubs_.upper_bound(p);
+  if (it == patch_stubs_.begin()) {
+    return nullptr;
+  }
+  --it;
+  const PatchStub& stub = it->second;
+  remote_code_ptr ret = stub.patched_code_ip(ip, same_addr);
+  if (ret.is_null() || !live_patch_stub(t, stub)) {
+    return nullptr;
+  }
+  return ret;
+}
+
+/**
+ * The extended jump patch whose patched code region contains |addr|, if any.
+ */
+static const PatchStub* patch_stub_for_patched_code(
+    const std::map<remote_ptr<uint8_t>, remote_ptr<uint8_t>>& by_patch_addr,
+    const std::map<remote_ptr<uint8_t>, PatchStub>& stubs,
+    remote_ptr<uint8_t> addr) {
+  auto it = by_patch_addr.upper_bound(addr);
+  if (it == by_patch_addr.begin()) {
+    return nullptr;
+  }
+  --it;
+  const PatchStub& stub = stubs.at(it->second);
+  return addr < stub.return_addr ? &stub : nullptr;
+}
+
+remote_code_ptr AddressSpace::stub_ip_for_patched_code_ip(
+    Task* t, remote_code_ptr addr, bool* in_patched_code) {
+  *in_patched_code = false;
+  remote_ptr<uint8_t> p = addr.to_data_ptr<uint8_t>();
+  const PatchStub* stub =
+      patch_stub_for_patched_code(patch_stubs_by_patch_addr_, patch_stubs_, p);
+  if (!stub || p == stub->patch_addr || !live_patch_stub(t, *stub)) {
+    return nullptr;
+  }
+  *in_patched_code = true;
+  return stub->stub_ip(addr);
+}
+
+bool AddressSpace::is_inside_patched_code(Task* t, remote_code_ptr addr) {
+  if (patch_stubs_by_patch_addr_.empty()) {
+    return false;
+  }
+  bool in_patched_code;
+  stub_ip_for_patched_code_ip(t, addr, &in_patched_code);
+  return in_patched_code;
+}
+
+void AddressSpace::replace_patches_with_original_code(
+    Task* t, uint8_t* buf, size_t length, remote_ptr<uint8_t> addr) {
+  if (patch_stubs_by_patch_addr_.empty()) {
+    return;
+  }
+  // Patched code regions are short. Start with the last one that starts
+  // before |addr|.
+  auto it = patch_stubs_by_patch_addr_.upper_bound(addr);
+  if (it != patch_stubs_by_patch_addr_.begin()) {
+    --it;
+  }
+  for (; it != patch_stubs_by_patch_addr_.end() && it->first < addr + length;
+       ++it) {
+    const PatchStub& stub = patch_stubs_.at(it->second);
+    MemoryRange region(stub.patch_addr,
+                       stub.patch_addr + stub.original_code.size());
+    MemoryRange overlap = region.intersect(MemoryRange(addr, length));
+    if (!overlap.size() || !live_patch_stub(t, stub)) {
+      continue;
+    }
+    memcpy(buf + (overlap.start().as_int() - addr.as_int()),
+           stub.original_code.data() +
+               (overlap.start().as_int() - stub.patch_addr.as_int()),
+           overlap.size());
+  }
+}
+
 void AddressSpace::at_preload_init(Task* t) {
   RR_ARCH_FUNCTION(at_preload_init_arch, t->arch(), t);
 }
@@ -1141,9 +1263,11 @@ bool AddressSpace::add_breakpoint(remote_code_ptr addr, BreakpointType type) {
                                    bkpt_size, overwritten_data)) {
       return false;
     }
-    t->write_bytes_helper(addr.to_data_ptr<uint8_t>(), bkpt_size,
-                 breakpoint_insn(arch()), nullptr,
-                 Task::IS_BREAKPOINT_RELATED);
+    if (!is_inside_patched_code(t, addr)) {
+      t->write_bytes_helper(addr.to_data_ptr<uint8_t>(), bkpt_size,
+                   breakpoint_insn(arch()), nullptr,
+                   Task::IS_BREAKPOINT_RELATED);
+    }
 
     auto it_and_is_new = breakpoints.insert(make_pair(addr, Breakpoint()));
     DEBUG_ASSERT(it_and_is_new.second);
@@ -1176,7 +1300,7 @@ void AddressSpace::restore_breakpoint_at(remote_code_ptr addr) {
   auto it = breakpoints.find(addr);
   if (it != breakpoints.end()) {
     Task* t = first_running_task();
-    if (t) {
+    if (t && !is_inside_patched_code(t, addr)) {
       t->write_bytes_helper(addr.to_data_ptr<uint8_t>(),
         bkpt_instruction_length(arch()),
         breakpoint_insn(arch()));
@@ -2025,6 +2149,8 @@ AddressSpace::AddressSpace(Session* session, const AddressSpace& o,
       monkeypatch_state(o.monkeypatch_state
                             ? new Monkeypatcher(*o.monkeypatch_state)
                             : nullptr),
+      patch_stubs_(o.patch_stubs_),
+      patch_stubs_by_patch_addr_(o.patch_stubs_by_patch_addr_),
       traced_syscall_ip_(o.traced_syscall_ip_),
       privileged_traced_syscall_ip_(o.privileged_traced_syscall_ip_),
       syscallbuf_enabled_(o.syscallbuf_enabled_),
@@ -2328,6 +2454,13 @@ void AddressSpace::maybe_update_breakpoints(Task* t, remote_ptr<uint8_t> addr,
       t->read_bytes_helper(bp_addr, bkpt_instruction_length(arch()),
         &it.second.overwritten_data, &ok);
       ASSERT(t, ok);
+      if (is_inside_patched_code(t, it.first)) {
+        // The write patched the code here. Don't break the jump to the
+        // extended jump patch.
+        LOG(debug) << "Not reinserting breakpoint at " << it.first
+                   << " inside patched code";
+        continue;
+      }
       t->write_bytes_helper(bp_addr, bkpt_instruction_length(arch()),
         breakpoint_insn(arch()));
     }

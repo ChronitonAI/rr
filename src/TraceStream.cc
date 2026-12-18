@@ -466,6 +466,23 @@ void TraceWriter::write_frame(RecordTask* t, const Event& ev,
       } else {
         event.setPatchSyscall(Void());
       }
+      for (const PatchStub& stub : ev.PatchSyscall().stubs) {
+        auto s = frame.initPatchStub();
+        s.setStart(stub.start.as_int());
+        s.setSize(stub.size);
+        s.setPatchAddr(stub.patch_addr.as_int());
+        s.setReturnAddr(stub.return_addr.as_int());
+        auto ranges = s.initPcRanges(stub.pc_ranges.size());
+        for (size_t i = 0; i < stub.pc_ranges.size(); ++i) {
+          const PatchStubPcRange& r = stub.pc_ranges[i];
+          ranges[i].setOffset(r.offset);
+          ranges[i].setLength(r.length);
+          ranges[i].setPatchedCodeAddr(r.patched_code_addr.as_int());
+          ranges[i].setSameAddr(r.same_addr);
+        }
+        s.setOriginalCode(Data::Reader(stub.original_code.data(),
+                                       stub.original_code.size()));
+      }
       break;
     case EV_SYSCALLBUF_ABORT_COMMIT:
       event.setSyscallbufAbortCommit(Void());
@@ -760,6 +777,26 @@ TraceFrame TraceReader::read_frame(FrameTime skip_before) {
     default:
       FATAL() << "Event type not supported";
       break;
+  }
+
+  if (ret.ev.type() == EV_PATCH_SYSCALL && frame.hasPatchStub()) {
+    auto s = frame.getPatchStub();
+    PatchStub stub;
+    stub.start = s.getStart();
+    stub.size = s.getSize();
+    stub.patch_addr = s.getPatchAddr();
+    stub.return_addr = s.getReturnAddr();
+    for (auto r : s.getPcRanges()) {
+      PatchStubPcRange range;
+      range.offset = r.getOffset();
+      range.length = r.getLength();
+      range.patched_code_addr = r.getPatchedCodeAddr();
+      range.same_addr = r.getSameAddr();
+      stub.pc_ranges.push_back(range);
+    }
+    auto code = s.getOriginalCode();
+    stub.original_code.assign(code.begin(), code.end());
+    ret.ev.PatchSyscall().stubs.push_back(std::move(stub));
   }
 
   return ret;

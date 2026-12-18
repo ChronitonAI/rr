@@ -756,6 +756,50 @@ public:
 
   void at_preload_init(Task* t);
 
+  /**
+   * Remember an extended jump patch that a patch event recorded in the trace
+   * created in this address space. Only used during replay, for debuggers.
+   */
+  void add_patch_stub(const PatchStub& stub);
+  /**
+   * If |ip| is in a pc range of a recorded extended jump patch that is still
+   * mapped and still jumped to from its patched code region, return the
+   * corresponding address in the patched code region, and set |*same_addr|
+   * to that range's |same_addr|. Otherwise return null.
+   */
+  remote_code_ptr patched_code_ip_for_stub_ip(Task* t, remote_code_ptr ip,
+                                              bool* same_addr = nullptr);
+  /**
+   * If |addr| is in the patched code region of such an extended jump patch
+   * (other than the start of that region, where the jump to the patch is),
+   * return the address in the patch that corresponds to it, if any, and set
+   * |*in_patched_code| to true. Otherwise return null and set
+   * |*in_patched_code| to false.
+   */
+  remote_code_ptr stub_ip_for_patched_code_ip(Task* t, remote_code_ptr addr,
+                                              bool* in_patched_code);
+  /**
+   * True if |addr| is in the patched code region of such an extended jump
+   * patch, after its start: a breakpoint instruction there would break the
+   * jump to the patch, so we don't write one there.
+   */
+  bool is_inside_patched_code(Task* t, remote_code_ptr addr);
+  /**
+   * In |buf|, which holds |length| bytes of memory at |addr|, replace the
+   * bytes of patched code regions of recorded extended jump patches that are
+   * still patched with the bytes they had before they were patched.
+   */
+  void replace_patches_with_original_code(Task* t, uint8_t* buf,
+                                          size_t length,
+                                          remote_ptr<uint8_t> addr);
+  bool has_patch_stubs() const { return !patch_stubs_.empty(); }
+  /**
+   * The recorded extended jump patch, still mapped and jumped to, that
+   * contains |ip|, or whose patched code region starts at |ip|.
+   */
+  const PatchStub* patch_stub_containing(Task* t, remote_code_ptr ip);
+  const PatchStub* patch_stub_jumped_to_from(Task* t, remote_code_ptr ip);
+
   /* The address of the syscall instruction from which traced syscalls made by
    * the syscallbuf will originate. */
   remote_code_ptr traced_syscall_ip() const { return traced_syscall_ip_; }
@@ -1307,6 +1351,11 @@ private:
   remote_ptr<void> vdso_start_addr;
   // The monkeypatcher that's handling this address space.
   std::unique_ptr<Monkeypatcher> monkeypatch_state;
+  // See add_patch_stub(). By start address, and the start addresses by the
+  // start of their patched code regions.
+  std::map<remote_ptr<uint8_t>, PatchStub> patch_stubs_;
+  std::map<remote_ptr<uint8_t>, remote_ptr<uint8_t>> patch_stubs_by_patch_addr_;
+  const PatchStub* live_patch_stub(Task* t, const PatchStub& stub);
   // The watchpoints set for tasks in this VM.  Watchpoints are
   // programmed per Task, but we track them per address space on
   // behalf of debuggers that assume that model.
