@@ -1700,6 +1700,7 @@ set(TESTS_WITH_PROGRAM
   breakpoint
   breakpoint_conditions
   breakpoint_overlap
+  breakpoint_unmapped
   call_function
   call_gettid
   chaos_buffered_syscalls

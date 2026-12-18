@@ -618,7 +618,11 @@ public:
   void notify_written(Task* t, remote_ptr<void> addr, size_t num_bytes,
                       uint32_t flags);
 
-  /** Ensure a breakpoint of |type| is set at |addr|. */
+  /**
+   * Ensure a breakpoint of |type| is set at |addr|. Returns false, without
+   * adding a reference, if the breakpoint instruction can't be put in memory
+   * there.
+   */
   bool add_breakpoint(remote_code_ptr addr, BreakpointType type);
   /**
    * Remove a |type| reference to the breakpoint at |addr|.  If
@@ -1062,6 +1066,23 @@ private:
   void destroy_breakpoint(BreakpointMap::const_iterator it);
 
   /**
+   * Write the breakpoint instruction at |addr|, saving the bytes it
+   * replaces in |overwritten_data|. Returns false if the memory can't be
+   * read or written.
+   */
+  bool write_breakpoint_insn(Task* t, remote_code_ptr addr,
+                             uint8_t* overwritten_data);
+  /**
+   * Return true if the breakpoint instruction is in memory at |addr|.
+   */
+  bool has_breakpoint_insn_at(Task* t, remote_code_ptr addr);
+  /**
+   * The memory in |range| was unmapped or replaced by a new mapping:
+   * mark the breakpoints in it with |mapping_changed|.
+   */
+  void note_mapping_changed_under_breakpoints(const MemoryRange& range);
+
+  /**
    * For each mapped segment overlapping [addr, addr +
    * num_bytes), call |f|.  Pass |f| the overlapping mapping,
    * the mapped resource, and the range of addresses remaining
@@ -1154,7 +1175,7 @@ private:
    * call ref()/unref() as appropriate.
    */
   struct Breakpoint {
-    Breakpoint() : internal_count(0), user_count(0) {}
+    Breakpoint() : internal_count(0), user_count(0), mapping_changed(false) {}
     Breakpoint(const Breakpoint& o) = default;
     // AddressSpace::destroy_all_breakpoints() can cause this
     // destructor to be invoked while we have nonzero total
@@ -1190,6 +1211,13 @@ private:
     // are set/removed.
     int internal_count, user_count;
     uint8_t overwritten_data[MAX_BKPT_INSTRUCTION_LENGTH];
+    // Set when the memory under the breakpoint was unmapped or replaced by
+    // a new mapping. The breakpoint instruction may not be in memory then,
+    // and |overwritten_data| may not be what it would have to restore.
+    // Memory that came back with its contents (a shared copy of a private
+    // mapping, say) still holds the instruction, so check memory before
+    // relying on either.
+    bool mapping_changed;
 
     int* counter(BreakpointType which) {
       DEBUG_ASSERT(BKPT_INTERNAL == which || BKPT_USER == which);

@@ -747,10 +747,22 @@ bool AddressSpace::is_breakpoint_in_private_read_only_memory(
 
 void AddressSpace::replace_breakpoints_with_original_values(
     uint8_t* dest, size_t length, remote_ptr<uint8_t> addr) {
+  MemoryRange dest_range(addr, length);
   for (auto& it : breakpoints) {
-    replace_in_buffer(MemoryRange(it.first.to_data_ptr<void>(), bkpt_instruction_length(arch())),
-                      it.second.original_data(),
-                      MemoryRange(addr, length), dest);
+    MemoryRange bp_range(it.first.to_data_ptr<void>(),
+                         bkpt_instruction_length(arch()));
+    if (it.second.mapping_changed) {
+      // Leave the bytes alone unless the part of the breakpoint
+      // instruction in |dest| is still in memory.
+      MemoryRange overlap = bp_range.intersect(dest_range);
+      if (overlap.size() > 0 &&
+          memcmp(dest + (overlap.start() - dest_range.start()),
+                 breakpoint_insn(arch()) + (overlap.start() - bp_range.start()),
+                 overlap.size())) {
+        continue;
+      }
+    }
+    replace_in_buffer(bp_range, it.second.original_data(), dest_range, dest);
   }
 }
 
@@ -1127,29 +1139,58 @@ void AddressSpace::remove_breakpoint(remote_code_ptr addr,
   destroy_breakpoint(it);
 }
 
+bool AddressSpace::write_breakpoint_insn(Task* t, remote_code_ptr addr,
+                                         uint8_t* overwritten_data) {
+  ssize_t bkpt_size = bkpt_instruction_length(arch());
+  if (bkpt_size != t->read_bytes_fallible(addr.to_data_ptr<uint8_t>(),
+                                          bkpt_size, overwritten_data)) {
+    return false;
+  }
+  bool ok = true;
+  t->write_bytes_helper(addr.to_data_ptr<uint8_t>(), bkpt_size,
+                        breakpoint_insn(arch()), &ok,
+                        Task::IS_BREAKPOINT_RELATED);
+  return ok;
+}
+
+bool AddressSpace::has_breakpoint_insn_at(Task* t, remote_code_ptr addr) {
+  uint8_t data[MAX_BKPT_INSTRUCTION_LENGTH];
+  ssize_t bkpt_size = bkpt_instruction_length(arch());
+  return bkpt_size == t->read_bytes_fallible(addr.to_data_ptr<uint8_t>(),
+                                             bkpt_size, data) &&
+         !memcmp(data, breakpoint_insn(arch()), bkpt_size);
+}
+
 bool AddressSpace::add_breakpoint(remote_code_ptr addr, BreakpointType type) {
+  // Grab a random task from the VM so we can use its
+  // read/write_mem() helpers.
+  Task* t = first_running_task();
   auto it = breakpoints.find(addr);
   if (it == breakpoints.end()) {
     uint8_t overwritten_data[MAX_BKPT_INSTRUCTION_LENGTH];
-    ssize_t bkpt_size = bkpt_instruction_length(arch());
-    // Grab a random task from the VM so we can use its
-    // read/write_mem() helpers.
-    Task* t = first_running_task();
-    if (!t ||
-        bkpt_size !=
-            t->read_bytes_fallible(addr.to_data_ptr<uint8_t>(),
-                                   bkpt_size, overwritten_data)) {
+    if (!t || !write_breakpoint_insn(t, addr, overwritten_data)) {
       return false;
     }
-    t->write_bytes_helper(addr.to_data_ptr<uint8_t>(), bkpt_size,
-                 breakpoint_insn(arch()), nullptr,
-                 Task::IS_BREAKPOINT_RELATED);
-
     auto it_and_is_new = breakpoints.insert(make_pair(addr, Breakpoint()));
     DEBUG_ASSERT(it_and_is_new.second);
     memcpy(it_and_is_new.first->second.overwritten_data,
       overwritten_data, sizeof(overwritten_data));
     it = it_and_is_new.first;
+  } else if (it->second.mapping_changed) {
+    // The memory under the breakpoint was unmapped or replaced since the
+    // breakpoint instruction was written. Write it into what is there now.
+    if (!t) {
+      return false;
+    }
+    if (!has_breakpoint_insn_at(t, addr)) {
+      uint8_t overwritten_data[MAX_BKPT_INSTRUCTION_LENGTH];
+      if (!write_breakpoint_insn(t, addr, overwritten_data)) {
+        return false;
+      }
+      memcpy(it->second.overwritten_data, overwritten_data,
+             sizeof(overwritten_data));
+    }
+    it->second.mapping_changed = false;
   }
   it->second.ref(type);
   return true;
@@ -1507,6 +1548,7 @@ void AddressSpace::unmap_internal(Task* t, remote_ptr<void> addr,
   };
   for_each_in_range(addr, num_bytes, unmapper);
 
+  note_mapping_changed_under_breakpoints(MemoryRange(addr, num_bytes));
   update_watchpoint_values(addr, addr + num_bytes);
   if (remix_module_) {
     remix_module_->notify_unmapped(static_cast<ReplayTask*>(t),
@@ -2304,6 +2346,15 @@ void AddressSpace::destroy_breakpoint(BreakpointMap::const_iterator it) {
   }
   auto ptr = it->first.to_data_ptr<uint8_t>();
   auto data = it->second.overwritten_data;
+  if (it->second.mapping_changed && !has_breakpoint_insn_at(t, it->first)) {
+    // The memory the breakpoint instruction was written into was unmapped
+    // or replaced. There's nothing of ours to restore, and the saved bytes
+    // would overwrite whatever is there now.
+    LOG(debug) << "Not writing back at " << ptr
+               << ": the breakpoint instruction isn't there";
+    breakpoints.erase(it);
+    return;
+  }
   if (bkpt_instruction_length(arch()) == 1) {
     LOG(debug) << "Writing back " << HEX(data[0]) << " at " << ptr;
   } else {
@@ -2312,6 +2363,17 @@ void AddressSpace::destroy_breakpoint(BreakpointMap::const_iterator it) {
   t->write_bytes_helper(ptr, bkpt_instruction_length(arch()),
     data, nullptr, Task::IS_BREAKPOINT_RELATED);
   breakpoints.erase(it);
+}
+
+void AddressSpace::note_mapping_changed_under_breakpoints(
+    const MemoryRange& range) {
+  for (auto& it : breakpoints) {
+    MemoryRange bp_range(it.first.to_data_ptr<void>(),
+                         bkpt_instruction_length(arch()));
+    if (bp_range.intersects(range)) {
+      it.second.mapping_changed = true;
+    }
+  }
 }
 
 void AddressSpace::maybe_update_breakpoints(Task* t, remote_ptr<uint8_t> addr,
@@ -2330,6 +2392,7 @@ void AddressSpace::maybe_update_breakpoints(Task* t, remote_ptr<uint8_t> addr,
       ASSERT(t, ok);
       t->write_bytes_helper(bp_addr, bkpt_instruction_length(arch()),
         breakpoint_insn(arch()));
+      it.second.mapping_changed = false;
     }
   }
 }
