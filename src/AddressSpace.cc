@@ -557,7 +557,7 @@ void AddressSpace::save_auxv(Task* t) {
 }
 
 void AddressSpace::save_interpreter_base(Task* t, std::vector<uint8_t> auxv) {
-  saved_interpreter_base_ = read_interpreter_base(auxv);
+  saved_interpreter_base_ = read_interpreter_base(t->arch(), auxv);
   save_ld_path(t, saved_interpreter_base());
 }
 

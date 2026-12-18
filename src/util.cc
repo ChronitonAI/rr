@@ -113,22 +113,26 @@ vector<uint8_t> read_auxv(Task* t) {
   RR_ARCH_FUNCTION(read_auxv_arch, t->arch(), t);
 }
 
-remote_ptr<void> read_interpreter_base(std::vector<uint8_t> auxv) {
-  if (auxv.size() == 0 || (auxv.size() % sizeof(uint64_t) != 0)) {
+template <typename Arch>
+static remote_ptr<void> read_interpreter_base_arch(const vector<uint8_t>& auxv) {
+  typedef typename Arch::unsigned_word Word;
+  if (auxv.size() == 0 || (auxv.size() % (2 * sizeof(Word)) != 0)) {
     // Corrupted or missing auxv
     return nullptr;
   }
-  remote_ptr<void> interpreter_base = nullptr;
-  for (size_t i = 0; i < (auxv.size() / sizeof(uint64_t)) - 1; i += 2) {
-    uint64_t* entry = ((uint64_t*)auxv.data())+i;
-    uint64_t kind = entry[0];
-    uint64_t value = entry[1];
-    if (kind == AT_BASE) {
-      interpreter_base = value;
-      break;
+  for (size_t i = 0; i < auxv.size(); i += 2 * sizeof(Word)) {
+    Word entry[2];
+    memcpy(entry, auxv.data() + i, sizeof(entry));
+    if (entry[0] == AT_BASE) {
+      return entry[1];
     }
   }
-  return interpreter_base;
+  return nullptr;
+}
+
+remote_ptr<void> read_interpreter_base(SupportedArch arch,
+                                       const vector<uint8_t>& auxv) {
+  RR_ARCH_FUNCTION(read_interpreter_base_arch, arch, auxv);
 }
 
 std::string read_ld_path(Task* t, remote_ptr<void> interpreter_base) {

@@ -1992,7 +1992,9 @@ static bool is_likely_interp(string fsname) {
 }
 
 #ifndef __BIONIC__
-static remote_ptr<void> base_addr_from_rendezvous(Task* t, string fname)
+template <typename Arch>
+static remote_ptr<void> base_addr_from_rendezvous_arch(Task* t,
+                                                       const string& fname)
 {
   remote_ptr<void> interpreter_base = t->vm()->saved_interpreter_base();
   if (!interpreter_base || !t->vm()->has_mapping(interpreter_base)) {
@@ -2022,8 +2024,8 @@ static remote_ptr<void> base_addr_from_rendezvous(Task* t, string fname)
     return nullptr;
   }
   bool ok = true;
-  remote_ptr<NativeArch::r_debug> r_debug_remote = interpreter_base.as_int()+r_debug_offset;
-  remote_ptr<NativeArch::link_map> link_map = t->read_mem(REMOTE_PTR_FIELD(r_debug_remote, r_map), &ok);
+  remote_ptr<typename Arch::r_debug> r_debug_remote = interpreter_base.as_int()+r_debug_offset;
+  remote_ptr<typename Arch::link_map> link_map = t->read_mem(REMOTE_PTR_FIELD(r_debug_remote, r_map), &ok);
   while (ok && link_map != nullptr) {
     if (fname == t->read_c_str(t->read_mem(REMOTE_PTR_FIELD(link_map, l_name), &ok), &ok)) {
       remote_ptr<void> result = t->read_mem(REMOTE_PTR_FIELD(link_map, l_addr), &ok);
@@ -2032,6 +2034,11 @@ static remote_ptr<void> base_addr_from_rendezvous(Task* t, string fname)
     link_map = t->read_mem(REMOTE_PTR_FIELD(link_map, l_next), &ok);
   }
   return nullptr;
+}
+
+static remote_ptr<void> base_addr_from_rendezvous(Task* t, const string& fname)
+{
+  RR_ARCH_FUNCTION(base_addr_from_rendezvous_arch, t->arch(), t, fname);
 }
 #endif
 

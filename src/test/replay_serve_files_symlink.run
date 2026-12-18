@@ -1,0 +1,16 @@
+source `dirname $0`/util.sh
+
+# The tracee loads libtest_lib through a symlink, so the name gdb gets from
+# the dynamic linker's link_map is not the name of the mapped file, and rr
+# finds the file through the dynamic linker's rendezvous structure.
+mkdir symlink_target
+cp $OBJDIR/lib/rr/libtest_lib$bitness.so symlink_target/
+ln -s symlink_target/libtest_lib$bitness.so libtest_lib$bitness.so
+
+RECORD_ARGS="--env=LD_LIBRARY_PATH=$PWD --no-file-cloning"
+record constructor$bitness
+rr pack $workdir/latest-trace || failed "'rr pack' failed"
+# Make sure rr pack really copied the file
+truncate --size 0 symlink_target/libtest_lib$bitness.so
+rm symlink_target/libtest_lib$bitness.so libtest_lib$bitness.so
+debug_gdb_only $TESTNAME_NO_BITNESS "--serve-files"

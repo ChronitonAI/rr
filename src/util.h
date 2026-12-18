@@ -70,9 +70,11 @@ enum Completion { COMPLETE, INCOMPLETE };
 std::vector<uint8_t> read_auxv(Task* t);
 
 /**
- * Returns the base address where the interpreter is mapped.
+ * Returns the base address where the interpreter is mapped (AT_BASE), given
+ * the raw auxv data of a task whose architecture is |arch|.
  */
-remote_ptr<void> read_interpreter_base(std::vector<uint8_t> auxv);
+remote_ptr<void> read_interpreter_base(SupportedArch arch,
+                                       const std::vector<uint8_t>& auxv);
 
 /**
  * Returns a string containing the file name of the interpreter.

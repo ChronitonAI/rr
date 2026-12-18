@@ -1982,6 +1982,7 @@ set(TESTS_WITHOUT_PROGRAM
   remove_watchpoint
   replay_overlarge_event_number
   replay_serve_files
+  replay_serve_files_symlink
   restart_invalid_checkpoint
   restart_unstable
   restart_diversion
