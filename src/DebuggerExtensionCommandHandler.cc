@@ -173,6 +173,258 @@ class RRSetSuppressRunHook(gdb.Command):
 RRHookRun()
 RRSetSuppressRunHook()
 
+def rr_query(cmd_name, args):
+    """Send rr the command cmd_name with args for the selected thread, and
+    return rr's response. This uses 'maint packet' like RRCmd does, because
+    gdb.RemoteTargetConnection.send_packet switches threads, which unwinders
+    must not do."""
+    thread = gdb.selected_thread()
+    packet = ("maint packet qRRCmd:%s:%d" %
+        (cmd_name, -1 if thread is None else thread.ptid[1]))
+    for arg in args:
+        packet += ":" + hex_escape(arg)
+    rv = gdb.execute(packet, to_string=True)
+    rv_match = re.search(r'received: \\*"([^"\\]*)\\*"', rv, re.MULTILINE)
+    if not rv_match:
+        return ''
+    return hex_unescape(rv_match.group(1)).strip()
+
+# gdb's names of the registers with DWARF numbers 0, 1, ... up to the pc.
+rr_dwarf_registers = {
+    'i386:x86-64': ['rax', 'rdx', 'rcx', 'rbx', 'rsi', 'rdi', 'rbp', 'rsp'] +
+        ['r%d' % i for i in range(8, 16)] + ['rip'],
+    'i386': ['eax', 'ecx', 'edx', 'ebx', 'esp', 'ebp', 'esi', 'edi', 'eip'],
+    'aarch64': ['x%d' % i for i in range(31)] + ['sp', 'pc'],
+}
+# The DWARF numbers of the pc and the stack pointer.
+rr_dwarf_pc_sp = {'i386:x86-64': (16, 7), 'i386': (8, 4), 'aarch64': (32, 31)}
+# The registers to save in gdb versions without gdb.Architecture.registers.
+rr_frame_registers = {
+    'i386:x86-64': rr_dwarf_registers['i386:x86-64'] + ['eflags'],
+    'i386': rr_dwarf_registers['i386'] + ['eflags'],
+    'aarch64': rr_dwarf_registers['aarch64'] + ['cpsr'],
+}
+
+# Before version 15, gdb ignores an unwinder's result if one of the saved
+# registers isn't entirely available. Later versions only ignore that register.
+try:
+    rr_check_saved_registers = int(gdb.VERSION.split('.')[0]) < 15
+except ValueError:
+    rr_check_saved_registers = True
+
+def rr_value_available(value):
+    """Whether a register's value is entirely available."""
+    try:
+        if value.is_optimized_out:
+            return False
+        if value.type.strip_typedefs().code in (gdb.TYPE_CODE_INT,
+                                                gdb.TYPE_CODE_PTR,
+                                                gdb.TYPE_CODE_FLAGS):
+            int(value)
+            return True
+        return '<unavailable>' not in str(value)
+    except gdb.error:
+        return False
+
+class RRPatchStub(object):
+    """The extended jump patch that a frame is in, and the registers of the
+    frame's caller, parsed from the response of rr-patch-stub-caller."""
+    def __init__(self, response):
+        fields = {}
+        # The registers that have a different value in the caller, by DWARF
+        # number.
+        self.caller_registers = {}
+        for token in response.split():
+            key, sep, value = token.partition('=')
+            if not sep:
+                raise ValueError(response)
+            if key.isdigit():
+                self.caller_registers[int(key)] = int(value, 16)
+            else:
+                fields[key] = value
+        self.name = fields['name']
+        self.start = int(fields['start'], 16)
+        self.end = int(fields['end'], 16)
+
+class RRFrameId(object):
+    def __init__(self, sp, pc):
+        self.sp = sp
+        self.pc = pc
+
+try:
+    from gdb.unwinder import Unwinder as RRUnwinder
+    from gdb.unwinder import register_unwinder as rr_register_unwinder
+except ImportError:
+    RRUnwinder = None
+
+if RRUnwinder is not None:
+    class RRPatchStubUnwinder(RRUnwinder):
+        """Unwinds frames in rr's extended jump patches, the code that patched
+        syscalls jump to. That code has no unwind info, but rr can compute the
+        registers of the caller, which is the patched code."""
+
+        def __init__(self):
+            RRUnwinder.__init__(self, 'rr-patch-stubs')
+            # Maps (thread, pc, sp) to an RRPatchStub, or to None if that's not
+            # in an extended jump patch. Cleared by invalidate().
+            self.stubs = {}
+            # Maps architecture names to the results of frame_registers().
+            self.saved_registers = {}
+
+        def invalidate(self, *args):
+            self.stubs.clear()
+
+        def frame_registers(self, pending_frame):
+            """The names of the registers that the caller of pending_frame has.
+            This is the same for all frames, so it's only computed once."""
+            arch = pending_frame.architecture()
+            names = self.saved_registers.get(arch.name())
+            if names is None:
+                if hasattr(arch, 'registers'):
+                    names = [r.name for r in arch.registers('save')]
+                else:
+                    names = rr_frame_registers[arch.name()]
+                if rr_check_saved_registers:
+                    names = [name for name in names if rr_value_available(
+                        pending_frame.read_register(name))]
+                self.saved_registers[arch.name()] = names
+            return names
+
+        def stub(self, pc, sp, arch):
+            """The RRPatchStub for the selected thread's frame with this pc and
+            stack pointer, or None if it's not in an extended jump patch."""
+            thread = gdb.selected_thread()
+            key = (None if thread is None else thread.ptid, pc, sp)
+            if key not in self.stubs:
+                sp_reg = rr_dwarf_pc_sp[arch.name()][1]
+                try:
+                    response = rr_query('rr-patch-stub-caller',
+                                        ['0x%x' % pc, '%d=0x%x' % (sp_reg, sp)])
+                    self.stubs[key] = (RRPatchStub(response)
+                                       if response.startswith('name=') else None)
+                except (gdb.error, ValueError, KeyError):
+                    self.stubs[key] = None
+            return self.stubs[key]
+
+        def frame_stub(self, frame):
+            """The RRPatchStub for a gdb.Frame or gdb.PendingFrame, or None if
+            it's not in an extended jump patch."""
+            arch = frame.architecture()
+            names = rr_dwarf_registers.get(arch.name())
+            if names is None:
+                return None
+            pc_reg, sp_reg = rr_dwarf_pc_sp[arch.name()]
+            pc = int(frame.read_register(names[pc_reg]))
+            # Extended jump patches are in anonymous memory, so there's no need
+            # to ask rr about code that belongs to an objfile.
+            progspace = gdb.current_progspace()
+            if hasattr(progspace, 'objfile_for_address'):
+                if progspace.objfile_for_address(pc) is not None:
+                    return None
+            elif (progspace.solib_name(pc) is not None or
+                  progspace.block_for_pc(pc) is not None):
+                return None
+            sp = int(frame.read_register(names[sp_reg]))
+            return self.stub(pc, sp, arch)
+
+        def __call__(self, pending_frame):
+            try:
+                stub = self.frame_stub(pending_frame)
+            except gdb.error:
+                # The pc or the stack pointer isn't available.
+                return None
+            if stub is None:
+                return None
+            arch = pending_frame.architecture()
+            names = rr_dwarf_registers[arch.name()]
+            sp_reg = rr_dwarf_pc_sp[arch.name()][1]
+            # The caller's stack pointer is also the CFA of this frame.
+            info = pending_frame.create_unwind_info(RRFrameId(
+                gdb.Value(stub.caller_registers[sp_reg]),
+                gdb.Value(stub.start)))
+            caller = dict((names[reg], value) for reg, value in
+                          stub.caller_registers.items() if reg < len(names))
+            # Registers that rr doesn't list are the same in the caller.
+            for name in self.frame_registers(pending_frame):
+                if name not in caller:
+                    info.add_saved_register(name,
+                                            pending_frame.read_register(name))
+            for name, value in caller.items():
+                reg_type = pending_frame.read_register(name).type
+                info.add_saved_register(name, gdb.Value(value).cast(reg_type))
+            return info
+
+    rr_patch_stub_unwinder = RRPatchStubUnwinder()
+    rr_register_unwinder(None, rr_patch_stub_unwinder, replace=True)
+    for rr_event in ['cont', 'memory_changed', 'register_changed',
+                     'new_inferior', 'exited', 'before_prompt']:
+        if hasattr(gdb.events, rr_event):
+            getattr(gdb.events, rr_event).connect(
+                rr_patch_stub_unwinder.invalidate)
+else:
+    rr_patch_stub_unwinder = None
+
+def rr_invalidate_unwinders():
+    if rr_patch_stub_unwinder is not None:
+        rr_patch_stub_unwinder.invalidate()
+
+try:
+    from gdb.FrameDecorator import FrameDecorator as RRFrameDecorator
+except ImportError:
+    RRFrameDecorator = None
+
+if rr_patch_stub_unwinder is not None and RRFrameDecorator is not None:
+    class RRPatchStubFrameDecorator(RRFrameDecorator):
+        """Names a frame in an extended jump patch in backtraces."""
+        def __init__(self, base, name):
+            RRFrameDecorator.__init__(self, base)
+            self.rr_name = name
+
+        def function(self):
+            return self.rr_name
+
+    class RRPatchStubFrameFilter(object):
+        """Names frames in extended jump patches in backtraces. Elsewhere gdb
+        shows them as ??, because they have no symbol."""
+        def __init__(self):
+            self.name = 'rr-patch-stubs'
+            self.priority = 100
+            self.user_enabled = True
+            gdb.frame_filters[self.name] = self
+
+        # gdb prints all frames a little differently when a frame filter is
+        # enabled, for example "at LIBRARY" instead of "from LIBRARY". So only
+        # enable this one if the backtrace has a frame in an extended jump
+        # patch. Only the innermost frame can be in one.
+        @property
+        def enabled(self):
+            if not self.user_enabled or not rr_patch_stub_unwinder.enabled:
+                return False
+            try:
+                return (rr_patch_stub_unwinder.frame_stub(gdb.newest_frame())
+                        is not None)
+            except gdb.error:
+                return False
+
+        @enabled.setter
+        def enabled(self, value):
+            self.user_enabled = value
+
+        def decorate(self, decorator):
+            try:
+                stub = rr_patch_stub_unwinder.frame_stub(
+                    decorator.inferior_frame())
+            except gdb.error:
+                stub = None
+            if stub is None:
+                return decorator
+            return RRPatchStubFrameDecorator(decorator, stub.name)
+
+        def filter(self, frame_iter):
+            return map(self.decorate, frame_iter)
+
+    RRPatchStubFrameFilter()
+
 #Automatically push an history entry when the program execution stops
 #(signal, breakpoint).This is fired before an interactive prompt is shown.
 #Disabled for now since it's not fully working.
@@ -189,11 +441,13 @@ end
 
   ss << string(R"Delimiter(
 define hookpost-back
+python rr_invalidate_unwinders()
 maintenance flush register-cache
 frame
 end
 
 define hookpost-forward
+python rr_invalidate_unwinders()
 maintenance flush register-cache
 frame
 end
