@@ -339,6 +339,57 @@ struct MemRange {
   end @1 :RemotePtr;
 }
 
+# An extended jump patch, or stub: the code that a patched syscall or trapping
+# instruction jumps to. This also says how a debugger can unwind out of it. The
+# stub's caller is the patched code at returnAddr. cfaRules give the caller's
+# stack pointer and regRules the caller's values of the registers that the stub
+# changes. All other registers are the same in the caller.
+struct PatchStub {
+  start @0 :RemotePtr;
+  size @1 :UInt32;
+  # The start and the end of the patched code region.
+  patchAddr @2 :RemotePtr;
+  returnAddr @3 :RemotePtr;
+  # Sorted by offset. Each rule applies up to the next rule's offset.
+  cfaRules @4 :List(PatchStubCfaRule);
+  # Sorted by offset. Each rule applies up to the offset of the next rule for
+  # the same register. Empty on x86, where stubs change only the stack pointer.
+  regRules @5 :List(PatchStubRegRule);
+}
+
+struct PatchStubCfaRule {
+  # Offset into the stub where this rule starts to apply.
+  offset @0 :UInt32;
+  kind @1 :Kind;
+  enum Kind {
+    # CFA = sp + value
+    spPlus @0;
+    # CFA = *(sp + value)
+    derefSpPlus @1;
+    # CFA = *value
+    derefAddr @2;
+  }
+  value @2 :Int64;
+}
+
+struct PatchStubRegRule {
+  # Offset into the stub where this rule starts to apply.
+  offset @0 :UInt32;
+  # A DWARF register number of the frame's architecture, like base.
+  reg @1 :UInt16;
+  kind @2 :Kind;
+  enum Kind {
+    # The register currently holds the caller's value.
+    sameValue @0;
+    # reg = base + value
+    regPlus @1;
+    # reg = *(base + value)
+    derefRegPlus @2;
+  }
+  base @3 :UInt16;
+  value @4 :Int64;
+}
+
 # The 'events' file is a sequence of these.
 struct Frame {
   tid @0 :Tid;
@@ -360,6 +411,9 @@ struct Frame {
   # function, otherwise zero.
   # For legacy reasons this lives here but it only applies to sched events.
   inSyscallbufSyscallHook @30 :UInt64;
+  # For patch events: the extended jump patch that the event created, if any.
+  # Older recordings don't have this field.
+  patchStub @33 :PatchStub;
   event :union {
     instructionTrap @7 :Void;
     patchSyscall @8 :Void;
